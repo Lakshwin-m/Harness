@@ -1,0 +1,5 @@
+/target
+/harness
+*.swp
+.env
+config/harness/keys.env
