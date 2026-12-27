@@ -3,9 +3,9 @@ A light weight agentic Harness built in Rust with a proper Sandbox and MCP tool 
 
 ## Status
 - M0 (WSL bootstrap): done.
-- M1 (core chat, config, providers, audit, fake provider, `read_file`): implemented and covered by offline tests.
-- Real-provider smoke tests are still needed once API keys are available.
-- Later milestones add plans, shell under sandbox, memory, and browser/MCP support. No shell tool is exposed yet.
+- M1 (core chat, config, providers, audit, fake provider, `read_file`): implemented, covered by offline tests, and smoke-tested live with OpenRouter's `openrouter/free` router. Gemini live validation is pending a `GEMINI_API_KEY`.
+- M2 (optional plans and streaming terminal UI): implemented. The default interactive experience is a full-screen TUI with a Codex-style layout, scrollable markdown transcript, pinned plan card, multiline composer, approval modal, and status bar. A plain streaming REPL remains available with `--no-tui` or automatically when stdin/stdout is not a terminal. Responses stream as they arrive and render markdown headings, lists, bold, inline code, and fenced code blocks without raw `**` markers. The agent can maintain an optional task plan with `update_plan`, `/plan` shows it, and audit records include the active `plan_step`.
+- Later milestones add shell under sandbox (M3), memory (M4), and browser/MCP support (M5). No shell tool is exposed yet.
 
 ## Requirements
 - Windows with WSL2 and an Ubuntu user account.
@@ -62,21 +62,37 @@ cargo fmt --all -- --check
 ## Run
 ```bash
 cargo run
+cargo run -- --no-tui
 cargo run -- --provider gemini
 ```
 
-At startup the selected provider validates its key and model. In M1, the only model tool is `read_file`.
+Interactive terminals open the full-screen TUI by default. Pass `--no-tui`, or pipe stdin/stdout, to use the plain streaming REPL. At startup the selected provider validates its key and model. In M2, the available tools are `read_file` and `update_plan`.
+
+### TUI controls
+- `Enter` — send message
+- `Shift+Enter`, `Alt+Enter`, or `Ctrl+J` — insert a newline
+- `↑` / `↓` — browse input history
+- `PgUp` / `PgDn` or `Shift+↑` / `Shift+↓` — scroll the transcript
+- `Ctrl+C` — clear the composer; press twice within two seconds to quit
+- `Esc` — clear the composer
+- `Home`, `End`, `Ctrl+A`/`Ctrl+E`, `Ctrl+U`, `Ctrl+K`, `Ctrl+W` — line editing shortcuts supported by the composer
+- Approval modal: `y` allows, `n` or `Esc` denies
+
+The header shows provider, model, project directory, available tools, and session ID. The status bar shows connection/activity, request/token counts, and keyboard hints. The composer supports bracketed paste and soft wrapping. `NO_COLOR=1` switches the TUI to a monochrome theme using bold and dim text instead of color.
 
 Chat commands:
-- `/help` — list commands
+- `/help` — list commands and keys in the TUI
 - `/provider [name]` — show providers or validate and switch for this session
 - `/audit` — show today's audit log path and recent entries
-- `/plan` — active plan (M2 placeholder)
+- `/plan` — show the active plan
+- `/clear` — clear the TUI transcript
 - `/memory` — project memory (M4 placeholder)
 - `/browser show` — browser dashboard (M5 placeholder)
-- `/quit` — exit
+- `/quit` or `/exit` — exit
 
-Audit records are written as redacted JSONL under `~/.harness/audit/`. Secrets are masked in errors, audit entries, and UI output.
+Responses stream in both the TUI and the plain REPL with markdown formatting. In the plain REPL, set `NO_COLOR=1` or pipe stdout to disable colors while keeping headings, list bullets, bold text, and code formatting without raw markdown markers.
+
+Audit records are written as redacted JSONL under `~/.harness/audit/`. Secrets are masked in errors, audit entries, and UI output. Records include `plan_step` (1-based) while a plan step is `in_progress`.
 
 ## Prompts
 Agent prompts live in `src/prompts/` and are compiled into the system message:
@@ -84,15 +100,17 @@ Agent prompts live in `src/prompts/` and are compiled into the system message:
 - `system.md` — role and operating principles
 - `agent_loop.md` — inspect/act/observe/adapt/finish loop
 - `tool_use.md` — tool-call rules and untrusted tool output handling
+- `plan.md` — optional planning guidance, included only when `update_plan` is available
 - `safety.md` — secrets, boundaries, and least-access behavior
 - `response.md` — response style and honesty about verification
 
 Edit the markdown files and rebuild to change agent behavior. The harness appends the project root and available tool names at runtime.
 
-## M1 safety boundaries
+## Safety boundaries
 - User-scoped configuration only; no project `.env` loading.
-- Only `read_file` is available.
+- Only `read_file` and `update_plan` are available. `update_plan` only updates in-memory UI/audit state.
 - `read_file` is confined to the current project directory and rejects `.env*`, `.git`, `.harness`, key-like files, binary files, oversized files, and symlink escapes.
 - Tool-call loops are capped by turn count and repeated-call detection.
-- Approvals are denied by default when stdin is not an interactive terminal.
+- Plans are optional, limited to 20 steps, and allow at most one `in_progress` step.
+- Approvals are denied by default when stdin is not an interactive terminal; in the TUI they require an explicit `y`.
 - API keys are never printed, including in debug output.

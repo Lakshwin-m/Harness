@@ -1,4 +1,7 @@
 pub mod files;
+pub mod memory;
+pub mod plan;
+pub mod shell;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -7,7 +10,9 @@ use std::pin::Pin;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
+use crate::plan::{PlanHandle, new_plan_handle};
 use crate::provider::ToolDefinition;
+use crate::redact::Redactor;
 
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
 
@@ -45,6 +50,10 @@ pub trait Tool: Send + Sync {
     fn requires_approval(&self, args: &Value) -> bool;
     fn approval_preview(&self, args: &Value) -> String;
 
+    fn plan_handle(&self) -> Option<PlanHandle> {
+        None
+    }
+
     fn execute<'a>(&'a self, args: &'a Value, ctx: &'a ToolContext) -> ToolFuture<'a>;
 }
 
@@ -66,6 +75,20 @@ impl ToolRegistry {
 
     pub fn with_read_file() -> Result<Self> {
         Self::new(vec![Box::new(files::ReadFileTool)])
+    }
+
+    pub fn with_builtin_tools(redactor: Redactor) -> Result<Self> {
+        let plan = new_plan_handle();
+        Self::new(vec![
+            Box::new(files::ReadFileTool),
+            Box::new(plan::UpdatePlanTool::new(plan)),
+            Box::new(shell::ShellTool),
+            Box::new(memory::RememberTool::new(redactor)),
+        ])
+    }
+
+    pub fn plan_handle(&self) -> Option<PlanHandle> {
+        self.tools.iter().find_map(|tool| tool.plan_handle())
     }
 
     pub fn definitions(&self) -> Vec<ToolDefinition> {
@@ -107,5 +130,18 @@ mod tests {
         assert_eq!(definitions[0].function.name, "read_file");
         assert_eq!(definitions[0].r#type, "function");
         assert!(registry.get("missing").is_none());
+    }
+
+    #[test]
+    fn registry_exposes_builtin_tools_and_plan_handle() {
+        let registry = ToolRegistry::with_builtin_tools(Redactor::default()).unwrap();
+        assert_eq!(
+            registry.names(),
+            vec!["read_file", "update_plan", "shell", "remember"]
+        );
+        assert!(registry.plan_handle().is_some());
+        assert!(registry.get("update_plan").is_some());
+        assert!(registry.get("shell").is_some());
+        assert!(registry.get("remember").is_some());
     }
 }

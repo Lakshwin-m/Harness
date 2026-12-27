@@ -3,14 +3,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use serde_json::Value;
 
-use harness::agent::{Agent, AgentSettings, AgentUi, ApprovalRequest, Approver};
+use harness::agent::{Agent, AgentSettings, ApprovalRequest, Approver};
 use harness::audit::AuditLog;
 use harness::config::{AppPaths, Config, Keys};
+use harness::memory::ProjectMemory;
+use harness::plan;
 use harness::provider::{Provider, RetryPolicy};
 use harness::redact::Redactor;
 use harness::tools::{ToolContext, ToolRegistry};
+use harness::ui::TerminalUi;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -22,6 +24,10 @@ struct Cli {
     /// Provider to use for this session (must be enabled in the user config)
     #[arg(long)]
     provider: Option<String>,
+
+    /// Disable the full-screen TUI and use the plain streaming REPL
+    #[arg(long)]
+    no_tui: bool,
 }
 
 #[tokio::main]
@@ -49,29 +55,49 @@ async fn run() -> Result<()> {
         .canonicalize()
         .context("failed to resolve the current directory")?;
     let context = ToolContext::new(project_root.clone())?;
-    let tools = ToolRegistry::with_read_file()?;
+    let memory = ProjectMemory::load(&project_root)?;
+    let tools = ToolRegistry::with_builtin_tools(redactor.clone())?;
     let tool_names = tools.names().join(", ");
 
     let selected = cli
         .provider
         .unwrap_or_else(|| config.default_provider.clone());
-    let provider = build_provider(&selected, &config, &keys)?;
-    provider
-        .validate()
-        .await
-        .with_context(|| format!("model validation failed for provider '{selected}'"))?;
-
     let settings = AgentSettings {
         max_turns: config.max_turns,
         input_token_budget: config.input_token_budget,
         ..AgentSettings::default()
     };
+
+    if io::stdin().is_terminal() && io::stdout().is_terminal() && !cli.no_tui {
+        return harness::tui::run(harness::tui::TuiLaunch {
+            config,
+            keys,
+            redactor,
+            audit,
+            context,
+            memory,
+            tools,
+            provider: selected,
+            settings,
+            session_id,
+            color: stdout_color(),
+            version: env!("CARGO_PKG_VERSION"),
+            tool_names,
+        });
+    }
+
+    let provider = build_provider(&selected, &config, &keys)?;
+    provider
+        .validate()
+        .await
+        .with_context(|| format!("model validation failed for provider '{selected}'"))?;
     let mut agent = Agent::new(
         provider,
         tools,
         audit,
         redactor.clone(),
         context,
+        memory,
         settings,
         &session_id,
     );
@@ -95,8 +121,10 @@ async fn run() -> Result<()> {
     );
     println!("Type /help for commands, /quit to exit.\n");
 
-    let approver = CliApprover;
-    let ui = ConsoleUi;
+    let approver = CliApprover {
+        redactor: redactor.clone(),
+    };
+    let ui = TerminalUi::new(io::stdout(), stdout_color());
 
     loop {
         print!("harness> ");
@@ -185,11 +213,28 @@ async fn handle_command(
             Ok(CommandAction::Continue)
         }
         "/plan" => {
-            println!("No active plan. Plan support is added in M2.");
+            let Some(handle) = agent.plan() else {
+                println!("Planning is not available in this tool set.");
+                return Ok(CommandAction::Continue);
+            };
+            let plan = plan::snapshot(&handle);
+            if plan.is_empty() {
+                println!("No active plan.");
+            } else {
+                println!(
+                    "Active plan ({}/{} done):",
+                    plan.completed_steps(),
+                    plan.steps.len()
+                );
+                println!("{}", plan.render_plain());
+            }
             Ok(CommandAction::Continue)
         }
         "/memory" => {
-            println!("Memory is not loaded yet; project memory support is added in M4.");
+            if !args.is_empty() {
+                bail!("usage: /memory");
+            }
+            println!("{}", agent.memory_display());
             Ok(CommandAction::Continue)
         }
         "/browser" => {
@@ -268,20 +313,25 @@ async fn handle_provider_command(
 
 fn print_help() {
     println!("/help               show this help");
-    println!("/plan               show the active plan (M2)");
+    println!("/plan               show the active plan");
     println!("/audit              show today's audit log path and recent entries");
-    println!("/memory             show loaded project memory (M4)");
+    println!("/memory             show loaded project memory");
     println!("/provider [name]    show providers or switch provider for this session");
     println!("/browser show       open the browser dashboard (M5)");
     println!("/quit               exit");
 }
 
-struct CliApprover;
+struct CliApprover {
+    redactor: Redactor,
+}
 
 impl Approver for CliApprover {
     fn approve(&self, request: &ApprovalRequest) -> bool {
-        println!("\nApproval required: {}", request.tool);
-        println!("{}", request.preview);
+        println!(
+            "\nApproval required: {}",
+            self.redactor.redact(&request.tool)
+        );
+        println!("{}", self.redactor.redact(&request.preview));
         if !io::stdin().is_terminal() {
             println!("Non-interactive input; approval denied by default.");
             return false;
@@ -295,29 +345,8 @@ impl Approver for CliApprover {
     }
 }
 
-struct ConsoleUi;
-
-impl AgentUi for ConsoleUi {
-    fn assistant_text(&self, text: &str) {
-        println!("\n{text}");
-    }
-
-    fn tool_call(&self, name: &str, arguments: &Value) {
-        let compact = serde_json::to_string(arguments).unwrap_or_else(|_| arguments.to_string());
-        println!("[tool] {name} {}", truncate_chars(&compact, 240));
-    }
-
-    fn tool_result(&self, name: &str, ok: bool, text: &str) {
-        if ok {
-            println!("[tool] {name}: ok ({} chars)", text.chars().count());
-        } else {
-            println!("[tool] {name}: {}", truncate_chars(text, 600));
-        }
-    }
-
-    fn notice(&self, message: &str) {
-        println!("[harness] {message}");
-    }
+fn stdout_color() -> bool {
+    io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
 fn read_stdin_line() -> Result<Option<String>> {

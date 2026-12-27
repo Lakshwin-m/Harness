@@ -1,7 +1,11 @@
 pub mod agent;
 pub mod audit;
 pub mod config;
+pub mod memory;
+pub mod plan;
 pub mod prompts;
 pub mod provider;
 pub mod redact;
 pub mod tools;
+pub mod tui;
+pub mod ui;

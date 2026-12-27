@@ -1,7 +1,11 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use crate::audit::{AuditLog, AuditRecord};
+use crate::memory::ProjectMemory;
+use crate::plan::{self, Plan, PlanHandle};
 use crate::prompts;
 use crate::provider::{ChatMessage, Provider, Usage};
 use crate::redact::Redactor;
@@ -47,6 +51,9 @@ impl Approver for DenyAll {
 
 pub trait AgentUi: Send + Sync {
     fn assistant_text(&self, _text: &str) {}
+    fn assistant_delta(&self, _delta: &str) {}
+    fn assistant_end(&self) {}
+    fn plan_updated(&self, _plan: &Plan) {}
     fn tool_call(&self, _name: &str, _arguments: &Value) {}
     fn tool_result(&self, _name: &str, _ok: bool, _text: &str) {}
     fn notice(&self, _message: &str) {}
@@ -77,9 +84,11 @@ pub struct Agent {
     audit: AuditLog,
     redactor: Redactor,
     context: ToolContext,
+    memory: ProjectMemory,
     settings: AgentSettings,
     messages: Vec<ChatMessage>,
     session_id: String,
+    plan: Option<PlanHandle>,
 }
 
 impl Agent {
@@ -90,11 +99,16 @@ impl Agent {
         audit: AuditLog,
         redactor: Redactor,
         context: ToolContext,
+        memory: ProjectMemory,
         settings: AgentSettings,
         session_id: impl Into<String>,
     ) -> Self {
         let session_id = session_id.into();
-        let system = prompts::system_prompt(context.project_root(), &tools.names());
+        let names = tools.names();
+        let memory_prompt = memory.prompt_text(&redactor);
+        let system =
+            prompts::system_prompt(context.project_root(), &names, memory_prompt.as_deref());
+        let plan = tools.plan_handle();
         let messages = vec![ChatMessage::system(system)];
         Self {
             provider,
@@ -102,10 +116,16 @@ impl Agent {
             audit,
             redactor,
             context,
+            memory,
             settings,
             messages,
             session_id,
+            plan,
         }
+    }
+
+    pub fn plan(&self) -> Option<PlanHandle> {
+        self.plan.clone()
     }
 
     pub fn provider(&self) -> &Provider {
@@ -118,6 +138,10 @@ impl Agent {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn memory_display(&self) -> String {
+        self.memory.display(&self.redactor)
     }
 
     pub fn settings(&self) -> &AgentSettings {
@@ -140,13 +164,26 @@ impl Agent {
         for turn in 1..=self.settings.max_turns {
             turns = turn;
             let definitions = self.tools.definitions();
+            let streamed = AtomicBool::new(false);
+            let on_delta = |delta: &str| {
+                streamed.store(true, Ordering::Relaxed);
+                ui.assistant_delta(delta);
+            };
             let response = match self
                 .provider
-                .complete(self.messages.clone(), definitions)
+                .complete_streaming(self.messages.clone(), definitions, &on_delta)
                 .await
             {
-                Ok(response) => response,
+                Ok(response) => {
+                    if streamed.load(Ordering::Relaxed) {
+                        ui.assistant_end();
+                    }
+                    response
+                }
                 Err(error) => {
+                    if streamed.load(Ordering::Relaxed) {
+                        ui.assistant_end();
+                    }
                     let message = self.redactor.redact(&format!("{error:#}"));
                     let mut record = self.audit_base("model_error");
                     record.decision = Some("error".to_string());
@@ -158,9 +195,12 @@ impl Agent {
 
             run_usage.add(response.usage);
 
+            let was_streamed = streamed.load(Ordering::Relaxed);
             let content = response.content.filter(|text| !text.trim().is_empty());
             if let Some(text) = &content {
-                ui.assistant_text(text);
+                if !was_streamed {
+                    ui.assistant_text(text);
+                }
                 last_text = Some(text.clone());
             }
 
@@ -299,6 +339,15 @@ impl Agent {
                 ));
                 self.record_tool_call(&name, arguments, "allowed", &result)?;
                 ui.tool_result(&name, ok, &result);
+                if ok
+                    && name == "update_plan"
+                    && let Some(plan) = self.plan.as_ref()
+                {
+                    ui.plan_updated(&plan::snapshot(plan));
+                }
+                if ok && name == "remember" {
+                    self.reload_memory();
+                }
                 self.messages.push(ChatMessage::tool(call_id, result));
             }
 
@@ -334,10 +383,31 @@ impl Agent {
         })
     }
 
+    fn reload_memory(&mut self) {
+        if let Ok(memory) = ProjectMemory::load(self.context.project_root()) {
+            self.memory = memory;
+            self.refresh_system_prompt();
+        }
+    }
+
+    fn refresh_system_prompt(&mut self) {
+        let names = self.tools.names();
+        let memory_prompt = self.memory.prompt_text(&self.redactor);
+        let system = prompts::system_prompt(
+            self.context.project_root(),
+            &names,
+            memory_prompt.as_deref(),
+        );
+        if let Some(first) = self.messages.first_mut() {
+            *first = ChatMessage::system(system);
+        }
+    }
+
     fn audit_base(&self, event: &str) -> AuditRecord {
         let mut record = AuditRecord::new(&self.session_id, event);
         record.provider = Some(self.provider.name().to_string());
         record.model = Some(self.provider.model().to_string());
+        record.plan_step = self.plan.as_ref().and_then(plan::active_step_number);
         record
     }
 
@@ -458,6 +528,7 @@ mod tests {
         redactor: Redactor,
     ) -> Agent {
         let context = ToolContext::new(project).unwrap();
+        let memory = ProjectMemory::load(project).unwrap();
         let audit =
             AuditLog::new(audit_dir.to_path_buf(), "session-test", redactor.clone()).unwrap();
         Agent::new(
@@ -466,6 +537,7 @@ mod tests {
             audit,
             redactor,
             context,
+            memory,
             settings,
             "session-test",
         )
@@ -473,6 +545,9 @@ mod tests {
 
     struct CaptureUi {
         texts: Mutex<Vec<String>>,
+        deltas: Mutex<Vec<String>>,
+        ends: AtomicUsize,
+        plans: Mutex<Vec<Plan>>,
         notices: Mutex<Vec<String>>,
         results: Mutex<Vec<(String, bool, String)>>,
     }
@@ -481,6 +556,9 @@ mod tests {
         fn new() -> Self {
             Self {
                 texts: Mutex::new(Vec::new()),
+                deltas: Mutex::new(Vec::new()),
+                ends: AtomicUsize::new(0),
+                plans: Mutex::new(Vec::new()),
                 notices: Mutex::new(Vec::new()),
                 results: Mutex::new(Vec::new()),
             }
@@ -490,6 +568,18 @@ mod tests {
     impl AgentUi for CaptureUi {
         fn assistant_text(&self, text: &str) {
             self.texts.lock().unwrap().push(text.to_string());
+        }
+
+        fn assistant_delta(&self, delta: &str) {
+            self.deltas.lock().unwrap().push(delta.to_string());
+        }
+
+        fn assistant_end(&self) {
+            self.ends.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn plan_updated(&self, plan: &Plan) {
+            self.plans.lock().unwrap().push(plan.clone());
         }
 
         fn tool_result(&self, name: &str, ok: bool, text: &str) {
@@ -891,6 +981,173 @@ mod tests {
             "{}",
             tool_result.chars().count()
         );
+        let _ = base;
+    }
+
+    #[tokio::test]
+    async fn streaming_provider_uses_delta_and_end_hooks() {
+        let (base, project, audit_dir) = temp_base("streaming");
+        let fake = FakeProvider::new([ChatResponse::text("Hello **world**")]).with_streaming();
+        let mut agent = build_agent(
+            Provider::Fake(fake),
+            ToolRegistry::with_builtin_tools(Redactor::default()).unwrap(),
+            &project,
+            &audit_dir,
+            AgentSettings::default(),
+            Redactor::default(),
+        );
+        let ui = CaptureUi::new();
+        let outcome = agent.run("say hello", &ui, &DenyAll).await.unwrap();
+
+        assert_eq!(outcome.text.as_deref(), Some("Hello **world**"));
+        assert!(ui.texts.lock().unwrap().is_empty());
+        assert_eq!(ui.deltas.lock().unwrap().concat(), "Hello **world**");
+        assert_eq!(ui.ends.load(Ordering::SeqCst), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn update_plan_tool_updates_ui_and_audit_plan_step() {
+        let (base, project, audit_dir) = temp_base("plan-flow");
+        let fake = FakeProvider::new([
+            ChatResponse::tool_call(
+                "c1",
+                "update_plan",
+                json!({
+                    "plan": [
+                        {"step": "Inspect", "status": "in_progress"},
+                        {"step": "Answer", "status": "pending"}
+                    ]
+                }),
+            ),
+            ChatResponse::tool_call(
+                "c2",
+                "update_plan",
+                json!({
+                    "plan": [
+                        {"step": "Inspect", "status": "completed"},
+                        {"step": "Answer", "status": "completed"}
+                    ]
+                }),
+            ),
+            ChatResponse::text("done"),
+        ]);
+        let mut agent = build_agent(
+            Provider::Fake(fake),
+            ToolRegistry::with_builtin_tools(Redactor::default()).unwrap(),
+            &project,
+            &audit_dir,
+            AgentSettings::default(),
+            Redactor::default(),
+        );
+        let ui = CaptureUi::new();
+        let outcome = agent.run("plan then finish", &ui, &DenyAll).await.unwrap();
+
+        assert_eq!(outcome.stop_reason, StopReason::Completed);
+        let plan = agent.plan().unwrap();
+        let snapshot = plan::snapshot(&plan);
+        assert_eq!(snapshot.completed_steps(), 2);
+        assert_eq!(ui.plans.lock().unwrap().len(), 2);
+        assert_eq!(ui.plans.lock().unwrap()[0].active_step_number(), Some(1));
+
+        let records = read_audit(&audit_dir);
+        let model_calls: Vec<&Value> = records
+            .iter()
+            .filter(|record| record["event"] == "model_call")
+            .collect();
+        assert_eq!(model_calls.len(), 3);
+        assert!(model_calls[0]["plan_step"].is_null());
+        assert_eq!(model_calls[1]["plan_step"], 1);
+        assert!(model_calls[2]["plan_step"].is_null());
+        let tool_calls: Vec<&Value> = records
+            .iter()
+            .filter(|record| record["event"] == "tool_call")
+            .collect();
+        assert_eq!(tool_calls.len(), 2);
+        assert_eq!(tool_calls[0]["tool"], "update_plan");
+        assert_eq!(tool_calls[0]["plan_step"], 1);
+        assert!(tool_calls[1]["plan_step"].is_null());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn loads_project_memory_into_system_prompt() {
+        let (base, project, audit_dir) = temp_base("memory-load");
+        fs::create_dir_all(project.join(".harness")).unwrap();
+        fs::write(project.join(".harness/memory.md"), "Use tabs for Rust.\n").unwrap();
+        let fake = FakeProvider::new([ChatResponse::text("ok")]);
+        let mut agent = build_agent(
+            Provider::Fake(fake.clone()),
+            ToolRegistry::with_builtin_tools(Redactor::default()).unwrap(),
+            &project,
+            &audit_dir,
+            AgentSettings::default(),
+            Redactor::default(),
+        );
+        agent.run("hello", &SilentUi, &DenyAll).await.unwrap();
+        let requests = fake.requests();
+        let system = requests[0].messages[0].content.as_deref().unwrap();
+        assert!(system.contains("## Loaded project memory"), "{system}");
+        assert!(system.contains("Use tabs for Rust."), "{system}");
+        assert!(agent.memory_display().contains("Use tabs for Rust."));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn remember_tool_persists_and_refreshes_memory_prompt() {
+        let (base, project, audit_dir) = temp_base("memory-remember");
+        let secret = "sk-or-v1-memory-secret-123456";
+        let fake = FakeProvider::new([
+            ChatResponse::tool_call(
+                "c1",
+                "remember",
+                json!({"content": format!("Use tabs for Rust; token {secret}")}),
+            ),
+            ChatResponse::text("Remembered."),
+        ]);
+        let redactor = Redactor::new([secret]);
+        let mut agent = build_agent(
+            Provider::Fake(fake.clone()),
+            ToolRegistry::with_builtin_tools(redactor.clone()).unwrap(),
+            &project,
+            &audit_dir,
+            AgentSettings::default(),
+            redactor,
+        );
+        let ui = CaptureUi::new();
+        let approver = FixedApprover::new(true);
+        let outcome = agent.run("remember this", &ui, &approver).await.unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::Completed);
+
+        let saved = fs::read_to_string(project.join(".harness/memory.md")).unwrap();
+        assert!(saved.contains("Use tabs for Rust"), "{saved}");
+        assert!(!saved.contains(secret), "{saved}");
+        assert!(saved.contains("[REDACTED]"), "{saved}");
+        assert!(agent.memory_display().contains("Use tabs for Rust"));
+        assert!(!agent.memory_display().contains(secret));
+        assert!(
+            ui.results.lock().unwrap()[0]
+                .2
+                .contains("Saved to project memory")
+        );
+
+        let requests = fake.requests();
+        assert!(
+            !requests[0].messages[0]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("Use tabs for Rust")
+        );
+        let refreshed = requests[1].messages[0].content.as_deref().unwrap();
+        assert!(refreshed.contains("Use tabs for Rust"), "{refreshed}");
+        assert!(!refreshed.contains(secret), "{refreshed}");
+
+        let records = read_audit(&audit_dir);
+        let tool_record = records.iter().find(|r| r["event"] == "tool_call").unwrap();
+        assert_eq!(tool_record["tool"], "remember");
+        assert_eq!(tool_record["decision"], "allowed");
+        assert!(!tool_record.to_string().contains(secret));
         let _ = fs::remove_dir_all(&base);
     }
 }

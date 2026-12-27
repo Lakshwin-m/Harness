@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -135,12 +135,22 @@ where
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct StreamOptions {
+    pub include_usage: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDefinition>,
+    pub stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
 }
+
+pub type DeltaSink<'a> = &'a (dyn Fn(&str) + Send + Sync);
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Usage {
@@ -284,6 +294,120 @@ fn content_from_value(value: Option<Value>) -> Option<String> {
         }
         other => Some(other.to_string()),
     }
+}
+
+#[derive(Default)]
+struct ToolCallAccumulator {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct StreamAccumulator {
+    content: String,
+    tool_calls: BTreeMap<u64, ToolCallAccumulator>,
+    usage: Option<Usage>,
+    finish_reason: Option<String>,
+}
+
+impl StreamAccumulator {
+    fn apply(&mut self, value: &Value, on_delta: DeltaSink<'_>) -> std::result::Result<(), String> {
+        if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
+            let parsed: ApiUsage = serde_json::from_value(usage.clone())
+                .map_err(|error| format!("invalid stream usage: {error}"))?;
+            self.usage = Some(parsed.into());
+        }
+        let Some(choice) = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+        else {
+            return Ok(());
+        };
+        if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = Some(finish_reason.to_string());
+        }
+        let Some(delta) = choice.get("delta") else {
+            return Ok(());
+        };
+        if let Some(text) = content_from_value(delta.get("content").cloned())
+            && !text.is_empty()
+        {
+            self.content.push_str(&text);
+            on_delta(&text);
+        }
+        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for tool_call in tool_calls {
+                self.apply_tool_call(tool_call)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_tool_call(&mut self, value: &Value) -> std::result::Result<(), String> {
+        let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let entry = self.tool_calls.entry(index).or_default();
+        if let Some(id) = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            entry.id = id.to_string();
+        }
+        let Some(function) = value.get("function") else {
+            return Ok(());
+        };
+        if let Some(name) = function
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+        {
+            if entry.name.is_empty() || name.starts_with(&entry.name) {
+                entry.name = name.to_string();
+            } else {
+                entry.name.push_str(name);
+            }
+        }
+        match function.get("arguments") {
+            Some(Value::String(fragment)) => entry.arguments.push_str(fragment),
+            Some(Value::Null) | None => {}
+            Some(other) => entry.arguments.push_str(&other.to_string()),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> ChatResponse {
+        let tool_calls = self
+            .tool_calls
+            .into_values()
+            .map(|call| ToolCall {
+                id: call.id,
+                r#type: default_tool_type(),
+                function: FunctionCall {
+                    name: call.name,
+                    arguments: if call.arguments.trim().is_empty() {
+                        "{}".to_string()
+                    } else {
+                        call.arguments
+                    },
+                },
+            })
+            .collect();
+        ChatResponse {
+            content: (!self.content.is_empty()).then_some(self.content),
+            tool_calls,
+            usage: self.usage.unwrap_or_default(),
+            finish_reason: self.finish_reason,
+        }
+    }
+}
+
+fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -445,13 +569,38 @@ impl HttpProvider {
         messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
     ) -> Result<ChatResponse> {
-        let request = ChatRequest {
-            model: self.model.clone(),
-            messages,
-            tools,
-        };
+        self.complete_inner(messages, tools, false, None).await
+    }
+
+    async fn complete_streaming(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDefinition>,
+        on_delta: DeltaSink<'_>,
+    ) -> Result<ChatResponse> {
+        self.complete_inner(messages, tools, true, Some(on_delta))
+            .await
+    }
+
+    async fn complete_inner(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDefinition>,
+        stream: bool,
+        on_delta: Option<DeltaSink<'_>>,
+    ) -> Result<ChatResponse> {
         let mut attempt = 0u32;
+        let mut include_stream_usage = stream;
         loop {
+            let request = ChatRequest {
+                model: self.model.clone(),
+                messages: messages.clone(),
+                tools: tools.clone(),
+                stream,
+                stream_options: include_stream_usage.then_some(StreamOptions {
+                    include_usage: true,
+                }),
+            };
             self.stats.record_attempt(attempt > 0);
             let sent = self
                 .client
@@ -463,9 +612,18 @@ impl HttpProvider {
                 .await;
 
             match sent {
-                Ok(response) => {
+                Ok(mut response) => {
                     let status = response.status();
                     let retry_after = parse_retry_after(response.headers());
+                    if status.is_success() && stream && is_event_stream(response.headers()) {
+                        let sink = on_delta.ok_or_else(|| anyhow!("streaming callback missing"))?;
+                        let parsed = self
+                            .consume_stream(&mut response, sink)
+                            .await
+                            .with_context(|| format!("{} stream failed", self.name))?;
+                        self.stats.record_usage(parsed.usage);
+                        return Ok(parsed);
+                    }
                     let body = response.text().await.unwrap_or_default();
                     if status.is_success() {
                         let parsed = self.parse_completion_body(&body).with_context(|| {
@@ -473,6 +631,15 @@ impl HttpProvider {
                         })?;
                         self.stats.record_usage(parsed.usage);
                         return Ok(parsed);
+                    }
+                    if stream
+                        && include_stream_usage
+                        && matches!(status.as_u16(), 400 | 422)
+                        && body.to_ascii_lowercase().contains("stream_options")
+                    {
+                        include_stream_usage = false;
+                        attempt += 1;
+                        continue;
                     }
 
                     let message = self.redact_key(&error_message_from_body(&body));
@@ -499,6 +666,105 @@ impl HttpProvider {
                 }
             }
         }
+    }
+
+    async fn consume_stream(
+        &self,
+        response: &mut reqwest::Response,
+        on_delta: DeltaSink<'_>,
+    ) -> Result<ChatResponse> {
+        let mut accumulator = StreamAccumulator::default();
+        let mut buffer = Vec::new();
+        let mut saw_data = false;
+        let mut done = false;
+        while !done {
+            let Some(chunk) = response.chunk().await.map_err(|error| {
+                anyhow!(
+                    "{} stream read failed: {}",
+                    self.name,
+                    self.redact_key(&error.to_string())
+                )
+            })?
+            else {
+                break;
+            };
+            buffer.extend_from_slice(&chunk);
+            let mut start = 0usize;
+            while let Some(relative) = buffer[start..].iter().position(|byte| *byte == b'\n') {
+                let end = start + relative;
+                let line = String::from_utf8_lossy(&buffer[start..end]);
+                self.process_sse_line(
+                    line.trim_end_matches('\r'),
+                    &mut accumulator,
+                    &mut saw_data,
+                    &mut done,
+                    on_delta,
+                )?;
+                start = end + 1;
+                if done {
+                    break;
+                }
+            }
+            buffer.drain(..start);
+            if buffer.len() > 1024 * 1024 {
+                bail!("{} stream line is too long", self.name);
+            }
+        }
+        if !done && !buffer.is_empty() {
+            let line = String::from_utf8_lossy(&buffer);
+            self.process_sse_line(
+                line.trim_end_matches('\r'),
+                &mut accumulator,
+                &mut saw_data,
+                &mut done,
+                on_delta,
+            )?;
+        }
+        if !saw_data {
+            bail!("{} stream ended without data", self.name);
+        }
+        Ok(accumulator.finish())
+    }
+
+    fn process_sse_line(
+        &self,
+        line: &str,
+        accumulator: &mut StreamAccumulator,
+        saw_data: &mut bool,
+        done: &mut bool,
+        on_delta: DeltaSink<'_>,
+    ) -> Result<()> {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(':') {
+            return Ok(());
+        }
+        let Some(data) = line.strip_prefix("data:") else {
+            return Ok(());
+        };
+        let data = data.trim_start();
+        if data == "[DONE]" {
+            *done = true;
+            return Ok(());
+        }
+        *saw_data = true;
+        let value: Value = serde_json::from_str(data).map_err(|error| {
+            anyhow!(
+                "{} returned invalid stream JSON: {}",
+                self.name,
+                self.redact_key(&error.to_string())
+            )
+        })?;
+        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string());
+            bail!("{} stream error: {}", self.name, self.redact_key(&message));
+        }
+        accumulator
+            .apply(&value, on_delta)
+            .map_err(|message| anyhow!("{} stream error: {}", self.name, self.redact_key(&message)))
     }
 
     fn parse_completion_body(&self, body: &str) -> Result<ChatResponse> {
@@ -675,6 +941,7 @@ impl HttpProvider {
 pub struct FakeProvider {
     inner: Arc<Mutex<FakeInner>>,
     stats: ProviderStats,
+    streaming: bool,
 }
 
 struct FakeInner {
@@ -693,6 +960,7 @@ impl FakeProvider {
                 requests: Vec::new(),
             })),
             stats: ProviderStats::default(),
+            streaming: false,
         }
     }
 
@@ -703,7 +971,13 @@ impl FakeProvider {
                 requests: Vec::new(),
             })),
             stats: ProviderStats::default(),
+            streaming: false,
         }
+    }
+
+    pub fn with_streaming(mut self) -> Self {
+        self.streaming = true;
+        self
     }
 
     pub fn push_response(&self, response: ChatResponse) {
@@ -736,6 +1010,8 @@ impl FakeProvider {
                 model: "fake-model".to_string(),
                 messages,
                 tools,
+                stream: false,
+                stream_options: None,
             });
             inner
                 .responses
@@ -749,6 +1025,25 @@ impl FakeProvider {
             }
             Err(message) => bail!("{message}"),
         }
+    }
+
+    fn complete_streaming(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDefinition>,
+        on_delta: DeltaSink<'_>,
+    ) -> Result<ChatResponse> {
+        let response = self.complete(messages, tools)?;
+        if self.streaming
+            && let Some(text) = response.content.as_deref()
+        {
+            let chars: Vec<char> = text.chars().collect();
+            for chunk in chars.chunks(4) {
+                let piece: String = chunk.iter().collect();
+                on_delta(&piece);
+            }
+        }
+        Ok(response)
     }
 }
 
@@ -820,6 +1115,18 @@ impl Provider {
             Self::Fake(provider) => provider.complete(messages, tools),
         }
     }
+
+    pub async fn complete_streaming(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDefinition>,
+        on_delta: DeltaSink<'_>,
+    ) -> Result<ChatResponse> {
+        match self {
+            Self::Http(provider) => provider.complete_streaming(messages, tools, on_delta).await,
+            Self::Fake(provider) => provider.complete_streaming(messages, tools, on_delta),
+        }
+    }
 }
 
 fn is_retryable_status(status: u16) -> bool {
@@ -886,6 +1193,7 @@ mod tests {
 
     struct MockReply {
         status: u16,
+        content_type: &'static str,
         headers: Vec<(&'static str, &'static str)>,
         body: String,
     }
@@ -894,8 +1202,18 @@ mod tests {
         fn json(status: u16, body: Value) -> Self {
             Self {
                 status,
+                content_type: "application/json",
                 headers: Vec::new(),
                 body: body.to_string(),
+            }
+        }
+
+        fn sse(body: impl Into<String>) -> Self {
+            Self {
+                status: 200,
+                content_type: "text/event-stream",
+                headers: Vec::new(),
+                body: body.into(),
             }
         }
     }
@@ -945,9 +1263,10 @@ mod tests {
                     _ => "Error",
                 };
                 let mut output = format!(
-                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
                     reply.status,
                     reason,
+                    reply.content_type,
                     reply.body.len()
                 );
                 for (name, value) in reply.headers {
@@ -1054,6 +1373,7 @@ mod tests {
         let (base_url, server) = spawn_sequence(vec![
             MockReply {
                 status: 429,
+                content_type: "application/json",
                 headers: vec![("Retry-After", "0")],
                 body: json!({"error": {"message": "slow down"}}).to_string(),
             },
@@ -1239,5 +1559,139 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("ran out"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn streams_text_and_records_usage() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n",
+            ": keep-alive comment\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"lo **wor\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ld**\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, server) = spawn_sequence(vec![MockReply::sse(body)]).await;
+        let provider = Provider::http(
+            "test",
+            &config(&format!("{base_url}/v1"), "test-model"),
+            "test-secret-123".to_string(),
+            quick_retry(),
+        )
+        .unwrap();
+        let deltas = Mutex::new(Vec::<String>::new());
+        let on_delta = |delta: &str| deltas.lock().unwrap().push(delta.to_string());
+
+        let response = provider
+            .complete_streaming(vec![ChatMessage::user("hello")], Vec::new(), &on_delta)
+            .await
+            .unwrap();
+
+        assert_eq!(response.content.as_deref(), Some("Hello **world**"));
+        assert_eq!(deltas.lock().unwrap().concat(), "Hello **world**");
+        assert_eq!(response.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(response.usage.total_tokens, 14);
+        assert_eq!(provider.stats().total_tokens, 14);
+        let requests = server.await.unwrap();
+        assert!(requests[0].contains("\"stream\":true"));
+        assert!(requests[0].contains("\"include_usage\":true"));
+    }
+
+    #[tokio::test]
+    async fn streams_and_accumulates_tool_call_deltas() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, server) = spawn_sequence(vec![MockReply::sse(body)]).await;
+        let provider = Provider::http(
+            "test",
+            &config(&format!("{base_url}/v1"), "test-model"),
+            "test-secret-123".to_string(),
+            quick_retry(),
+        )
+        .unwrap();
+        let on_delta = |_delta: &str| {};
+
+        let response = provider
+            .complete_streaming(vec![ChatMessage::user("read it")], Vec::new(), &on_delta)
+            .await
+            .unwrap();
+        let _ = server.await.unwrap();
+
+        assert_eq!(response.content, None);
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].id, "call_1");
+        assert_eq!(response.tool_calls[0].function.name, "read_file");
+        assert_eq!(
+            response.tool_calls[0].function.arguments,
+            "{\"path\":\"a.txt\"}"
+        );
+        assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[tokio::test]
+    async fn retries_streaming_without_stream_options_when_rejected() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, server) = spawn_sequence(vec![
+            MockReply::json(
+                400,
+                json!({"error": {"message": "stream_options is not supported"}}),
+            ),
+            MockReply::sse(body),
+        ])
+        .await;
+        let provider = Provider::http(
+            "test",
+            &config(&format!("{base_url}/v1"), "test-model"),
+            "test-secret-123".to_string(),
+            quick_retry(),
+        )
+        .unwrap();
+        let on_delta = |_delta: &str| {};
+
+        let response = provider
+            .complete_streaming(vec![ChatMessage::user("hello")], Vec::new(), &on_delta)
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+
+        assert_eq!(response.content.as_deref(), Some("ok"));
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("\"stream_options\""));
+        assert!(requests[1].contains("\"stream\":true"));
+        assert!(!requests[1].contains("\"stream_options\""));
+        assert_eq!(provider.stats().requests, 2);
+    }
+
+    #[tokio::test]
+    async fn falls_back_when_streaming_returns_plain_json() {
+        let (base_url, server) =
+            spawn_sequence(vec![MockReply::json(200, completion_json("plain"))]).await;
+        let provider = Provider::http(
+            "test",
+            &config(&format!("{base_url}/v1"), "test-model"),
+            "test-secret-123".to_string(),
+            quick_retry(),
+        )
+        .unwrap();
+        let deltas = Mutex::new(Vec::<String>::new());
+        let on_delta = |delta: &str| deltas.lock().unwrap().push(delta.to_string());
+
+        let response = provider
+            .complete_streaming(vec![ChatMessage::user("hello")], Vec::new(), &on_delta)
+            .await
+            .unwrap();
+        let _ = server.await.unwrap();
+
+        assert_eq!(response.content.as_deref(), Some("plain"));
+        assert!(deltas.lock().unwrap().is_empty());
     }
 }
