@@ -179,6 +179,29 @@ fn sandbox_args(command: &str, project_root: &Path) -> Vec<OsString> {
 
     push_bind(&mut args, "--bind", project_root, project_root);
 
+    // Keep repository control files immutable even though the project itself is
+    // writable. Hide common dotenv files so shell commands cannot exfiltrate keys.
+    for relative in [
+        ".git/config",
+        ".git/hooks",
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".env.development",
+    ] {
+        let path = project_root.join(relative);
+        if let Ok(metadata) = fs::symlink_metadata(&path)
+            && !metadata.file_type().is_symlink()
+            && (relative.starts_with(".git/") || metadata.is_file())
+        {
+            if relative.starts_with(".git/") {
+                push_bind(&mut args, "--ro-bind", &path, &path);
+            } else {
+                push_bind(&mut args, "--ro-bind", "/dev/null", &path);
+            }
+        }
+    }
+
     let harness_dir = project_root.join(".harness");
     if let Ok(metadata) = fs::symlink_metadata(&harness_dir)
         && metadata.is_dir()

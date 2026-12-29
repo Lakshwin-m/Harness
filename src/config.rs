@@ -50,11 +50,73 @@ pub struct ProviderConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env_vars: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub default_provider: String,
     pub max_turns: usize,
     pub input_token_budget: usize,
     pub providers: BTreeMap<String, ProviderConfig>,
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+}
+
+fn valid_mcp_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn validate_mcp_server(name: &str, server: &McpServerConfig) -> Result<()> {
+    ensure!(
+        valid_mcp_server_name(name),
+        "MCP server name '{name}' must be 1-32 characters of letters, digits, '-' or '_'"
+    );
+    ensure!(
+        !server.command.trim().is_empty() && !server.command.contains('\0'),
+        "MCP server '{name}' has an invalid command"
+    );
+    ensure!(
+        server.command.len() <= 4_096,
+        "MCP server '{name}' command is too long"
+    );
+    ensure!(
+        server.args.len() <= 64,
+        "MCP server '{name}' has too many arguments (limit 64)"
+    );
+    for arg in &server.args {
+        ensure!(
+            !arg.contains('\0'),
+            "MCP server '{name}' has an argument containing a NUL byte"
+        );
+        ensure!(
+            arg.len() <= 4_096,
+            "MCP server '{name}' has an argument that is too long"
+        );
+    }
+    ensure!(
+        server.env_vars.len() <= 64,
+        "MCP server '{name}' has too many env_vars (limit 64)"
+    );
+    for env_name in &server.env_vars {
+        ensure!(
+            valid_env_name(env_name),
+            "MCP server '{name}' has invalid env_vars entry '{env_name}'"
+        );
+    }
+    Ok(())
 }
 
 impl Config {
@@ -97,6 +159,10 @@ impl Config {
             "default_provider '{}' is disabled",
             self.default_provider
         );
+
+        for (name, server) in &self.mcp_servers {
+            validate_mcp_server(name, server)?;
+        }
 
         for (name, provider) in &self.providers {
             ensure!(!name.trim().is_empty(), "provider name cannot be empty");
@@ -454,6 +520,39 @@ mod tests {
         assert!(config.providers["gemini"].enabled);
         assert!(!config.providers["openai"].enabled);
         assert_eq!(config.providers["openrouter"].model, OPENROUTER_FREE_ROUTER);
+        assert!(config.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn validates_mcp_server_configs() {
+        let raw = r#"
+default_provider = "openrouter"
+max_turns = 30
+input_token_budget = 5000
+
+[providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+model = "openrouter/free"
+key_env = "OPENROUTER_API_KEY"
+
+[mcp_servers.demo]
+command = "python3"
+args = ["server.py"]
+env_vars = ["DEMO_TOKEN"]
+"#;
+        let config: Config = toml::from_str(raw).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.mcp_servers["demo"].command, "python3");
+        assert_eq!(config.mcp_servers["demo"].env_vars, vec!["DEMO_TOKEN"]);
+
+        let mut bad = config.clone();
+        bad.mcp_servers.get_mut("demo").unwrap().env_vars = vec!["bad-name".into()];
+        assert!(bad.validate().unwrap_err().to_string().contains("env_vars"));
+
+        let mut bad = config.clone();
+        bad.mcp_servers
+            .insert("bad name".into(), config.mcp_servers["demo"].clone());
+        assert!(bad.validate().unwrap_err().to_string().contains("name"));
     }
 
     #[test]

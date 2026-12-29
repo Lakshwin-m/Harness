@@ -361,6 +361,13 @@ async fn handle_worker_command(
         "/memory" => {
             let _ = tx.send(TuiEvent::Info(agent.memory_display()));
         }
+        "/browser" => {
+            if args == ["show"] {
+                let _ = tx.send(TuiEvent::Info(agent.browser_display()));
+            } else {
+                bail!("usage: /browser show");
+            }
+        }
         other => bail!("Unknown command '{other}'. Type /help for commands."),
     }
     Ok(())

@@ -17,3 +17,10 @@ enabled = false
 base_url = "https://api.openai.com/v1"
 model = ""
 key_env = "OPENAI_API_KEY"
+
+# Optional MCP servers over stdio. Each server's tools are exposed to the model
+# with an mcp__<server>__<tool> prefix and require approval before every call.
+# [mcp_servers.example]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# env_vars = []

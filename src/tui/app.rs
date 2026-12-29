@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use ansi_to_tui::IntoText;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
@@ -13,6 +14,9 @@ use super::markdown::render_markdown;
 use super::theme::Theme;
 use crate::plan::{Plan, StepStatus};
 
+const LAMB_OPEN: &str = include_str!("lamb-mono-open.ans");
+const LAMB_BLINK: &str = include_str!("lamb-mono-blink.ans");
+
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const HELP_ITEMS: &[(&str, &str)] = &[
     ("/help", "show commands and keys"),
@@ -21,7 +25,10 @@ const HELP_ITEMS: &[(&str, &str)] = &[
     ("/audit", "show today's audit path and recent entries"),
     ("/provider [name]", "show providers or switch provider"),
     ("/memory", "show loaded project memory"),
-    ("/browser show", "open the browser dashboard (M5)"),
+    (
+        "/browser show",
+        "show browser control status and recent activity",
+    ),
     ("/quit", "exit"),
 ];
 const KEY_ITEMS: &[(&str, &str)] = &[
@@ -127,6 +134,7 @@ struct PendingApproval {
 
 pub(crate) struct App {
     version: &'static str,
+    #[allow(dead_code)]
     project_root: PathBuf,
     project_label: String,
     provider: String,
@@ -151,6 +159,7 @@ pub(crate) struct App {
     fatal: Option<String>,
     ctrl_c_armed: Option<Instant>,
     hint: Option<(String, Instant)>,
+    lamb_frames: [Text<'static>; 2],
 }
 
 impl App {
@@ -187,6 +196,14 @@ impl App {
             fatal: None,
             ctrl_c_armed: None,
             hint: None,
+            lamb_frames: [
+                LAMB_OPEN
+                    .into_text()
+                    .expect("embedded open lamb mascot must be valid ANSI"),
+                LAMB_BLINK
+                    .into_text()
+                    .expect("embedded blinking lamb mascot must be valid ANSI"),
+            ],
         }
     }
 
@@ -444,13 +461,15 @@ impl App {
             }
             "/browser" => {
                 if args == ["show"] {
-                    self.push_info("Browser dashboard support is added in M5.");
+                    self.start_busy("Working");
+                    UiAction::Command("/browser show".to_string())
                 } else if args.is_empty() {
-                    self.push_info("Usage: /browser show (browser support is added in M5).");
+                    self.push_info("Usage: /browser show");
+                    UiAction::None
                 } else {
                     self.push_error("usage: /browser show");
+                    UiAction::None
                 }
-                UiAction::None
             }
             "/provider" | "/audit" => {
                 self.start_busy("Working");
@@ -624,6 +643,7 @@ impl App {
         }
     }
 
+    #[allow(dead_code)]
     fn welcome_lines(&self) -> Vec<Line<'static>> {
         let theme = self.theme;
         vec![
@@ -903,28 +923,42 @@ impl App {
             })
         };
         if transcript_inner.width > 0 && transcript_inner.height > 0 {
-            let lines = if self.entries.is_empty() {
-                self.welcome_lines()
-            } else {
-                self.transcript_lines()
-            };
-            let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
-            let line_count = paragraph.line_count(transcript_inner.width);
-            let max_scroll = line_count.saturating_sub(transcript_inner.height as usize);
-            self.last_max_scroll = max_scroll;
             self.last_transcript_height = transcript_inner.height;
-            if self.scroll_offset > max_scroll {
-                self.scroll_offset = max_scroll;
-            }
-            let scroll = if self.entries.is_empty() {
-                0
+            if self.entries.is_empty() {
+                self.draw_welcome_panel(frame, transcript_inner);
+                self.last_max_scroll = 0;
             } else {
-                max_scroll.saturating_sub(self.scroll_offset)
-            };
-            frame.render_widget(
-                paragraph.scroll((scroll.min(u16::MAX as usize) as u16, 0)),
-                transcript_inner,
-            );
+                let paragraph =
+                    Paragraph::new(Text::from(self.transcript_lines())).wrap(Wrap { trim: false });
+                let max_scroll = paragraph
+                    .line_count(transcript_inner.width)
+                    .saturating_sub(transcript_inner.height as usize);
+                self.last_max_scroll = max_scroll;
+                if self.scroll_offset > max_scroll {
+                    self.scroll_offset = max_scroll;
+                }
+                let scroll = max_scroll.saturating_sub(self.scroll_offset);
+                frame.render_widget(
+                    paragraph.scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+                    transcript_inner,
+                );
+            }
+        }
+
+        if let (Some(plan_area), Some(plan)) = (plan_area, self.plan.as_ref()) {
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(theme.dim())
+                .title(Line::from(vec![
+                    Span::styled(" Plan ", theme.accent_bold()),
+                    Span::styled(
+                        format!("Â· {}/{} done ", plan.completed_steps(), plan.steps.len()),
+                        theme.dim(),
+                    ),
+                ]));
+            let content_h = plan_area.height.saturating_sub(2) as usize;
+            let lines = plan_lines(plan, content_h, plan_area.width, &theme);
+            frame.render_widget(Paragraph::new(Text::from(lines)).block(block), plan_area);
         }
 
         if let (Some(plan_area), Some(plan)) = (plan_area, self.plan.as_ref()) {
@@ -988,6 +1022,71 @@ impl App {
         if self.pending_approval.is_some() {
             self.draw_approval(frame);
         }
+    }
+
+    fn draw_welcome_panel(&self, frame: &mut Frame, area: Rect) {
+        let theme = self.theme;
+        let width = area.width.clamp(1, 112);
+        let height = area.height.clamp(1, 28);
+        let panel = Rect::new(
+            area.x + area.width.saturating_sub(width) / 2,
+            area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        );
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme.dim())
+            .title(Line::from(vec![
+                Span::styled(" Harness ", theme.accent_bold()),
+                Span::styled(format!("v{} ", self.version), theme.dim()),
+            ]));
+        let inner = block.inner(panel);
+        frame.render_widget(block, panel);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+
+        let columns = Layout::horizontal([Constraint::Length(58), Constraint::Min(1)]).split(inner);
+        let frame_index = if matches!(self.tick % 16, 5 | 6 | 11) {
+            1
+        } else {
+            0
+        };
+        let bob = if self.tick % 12 == 6 { 1 } else { 0 };
+        let mascot_area = Rect::new(
+            columns[0].x,
+            columns[0].y + bob,
+            columns[0].width,
+            columns[0].height.saturating_sub(bob),
+        )
+        .intersection(columns[0]);
+        frame.render_widget(
+            Paragraph::new(self.lamb_frames[frame_index].clone()).alignment(Alignment::Center),
+            mascot_area,
+        );
+
+        let right = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(columns[1]);
+        let recent = vec![
+            Line::from(Span::styled("Recent activity", theme.heading())),
+            Line::from(Span::styled("Ready for a new session", theme.dim())),
+            Line::from(Span::styled("Project loaded", theme.dim())),
+            Line::from(Span::styled(self.project_label.clone(), theme.dim())),
+            Line::from(Span::styled(
+                format!("{} / {}", self.provider, self.model),
+                theme.dim(),
+            )),
+            Line::from(Span::styled("/resume for more", theme.dim())),
+        ];
+        let whats_new = vec![
+            Line::from(Span::styled("What's new", theme.heading())),
+            Line::from(Span::styled("Built in Rust", theme.dim())),
+            Line::from(Span::styled("Approvals and audit log", theme.dim())),
+            Line::from(Span::styled("Type /help for commands", theme.dim())),
+        ];
+        frame.render_widget(Paragraph::new(Text::from(recent)), right[0]);
+        frame.render_widget(Paragraph::new(Text::from(whats_new)), right[1]);
     }
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
@@ -1416,6 +1515,15 @@ mod tests {
         assert_eq!(
             app.handle_key(key(KeyCode::Enter)),
             UiAction::Command("/memory".to_string())
+        );
+        assert!(app.is_busy());
+        app.on_event(TuiEvent::Idle);
+        assert!(!app.is_busy());
+
+        app.composer.insert_str("/browser show");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            UiAction::Command("/browser show".to_string())
         );
         assert!(app.is_busy());
         app.on_event(TuiEvent::Idle);

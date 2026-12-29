@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod files;
 pub mod memory;
 pub mod plan;
@@ -54,6 +55,10 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    fn status(&self) -> Option<String> {
+        None
+    }
+
     fn execute<'a>(&'a self, args: &'a Value, ctx: &'a ToolContext) -> ToolFuture<'a>;
 }
 
@@ -78,13 +83,19 @@ impl ToolRegistry {
     }
 
     pub fn with_builtin_tools(redactor: Redactor) -> Result<Self> {
+        Self::with_extra_tools(redactor, Vec::new())
+    }
+
+    pub fn with_extra_tools(redactor: Redactor, extra: Vec<Box<dyn Tool>>) -> Result<Self> {
         let plan = new_plan_handle();
-        Self::new(vec![
+        let mut tools: Vec<Box<dyn Tool>> = vec![
             Box::new(files::ReadFileTool),
             Box::new(plan::UpdatePlanTool::new(plan)),
             Box::new(shell::ShellTool),
             Box::new(memory::RememberTool::new(redactor)),
-        ])
+        ];
+        tools.extend(extra);
+        Self::new(tools)
     }
 
     pub fn plan_handle(&self) -> Option<PlanHandle> {

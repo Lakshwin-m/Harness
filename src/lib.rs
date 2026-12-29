@@ -1,11 +1,14 @@
 pub mod agent;
 pub mod audit;
 pub mod config;
+pub mod context;
+pub mod mcp;
 pub mod memory;
 pub mod plan;
 pub mod prompts;
 pub mod provider;
 pub mod redact;
+pub mod session;
 pub mod tools;
 pub mod tui;
 pub mod ui;

@@ -6,6 +6,7 @@ description = "A terminal coding agent with approvals, an audit log, and a sandb
 publish = false
 
 [dependencies]
+ansi-to-tui = "9"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"

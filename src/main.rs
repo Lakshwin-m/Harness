@@ -11,7 +11,8 @@ use harness::memory::ProjectMemory;
 use harness::plan;
 use harness::provider::{Provider, RetryPolicy};
 use harness::redact::Redactor;
-use harness::tools::{ToolContext, ToolRegistry};
+use harness::tools::browser::BrowserTool;
+use harness::tools::{Tool, ToolContext, ToolRegistry};
 use harness::ui::TerminalUi;
 
 #[derive(Debug, Parser)]
@@ -28,6 +29,14 @@ struct Cli {
     /// Disable the full-screen TUI and use the plain streaming REPL
     #[arg(long)]
     no_tui: bool,
+
+    /// Enable isolated Chrome browser control through the agent-browser CLI
+    #[arg(long)]
+    browser: bool,
+
+    /// Resume a previously saved session ID from ~/.harness/sessions.
+    #[arg(long, value_name = "SESSION_ID")]
+    resume: Option<String>,
 }
 
 #[tokio::main]
@@ -44,7 +53,7 @@ async fn run() -> Result<()> {
     let config = Config::load(&paths)?;
     let keys = Keys::load(&paths)?;
     let redactor = Redactor::new(keys.secret_values(&config));
-    let session_id = new_session_id();
+    let session_id = cli.resume.unwrap_or_else(new_session_id);
 
     paths.ensure_state_dirs()?;
     let audit = AuditLog::new(paths.audit_dir.clone(), &session_id, redactor.clone())?;
@@ -56,7 +65,16 @@ async fn run() -> Result<()> {
         .context("failed to resolve the current directory")?;
     let context = ToolContext::new(project_root.clone())?;
     let memory = ProjectMemory::load(&project_root)?;
-    let tools = ToolRegistry::with_builtin_tools(redactor.clone())?;
+    let mut extra_tools: Vec<Box<dyn Tool>> = Vec::new();
+    if cli.browser {
+        extra_tools.push(Box::new(BrowserTool::new()));
+    }
+    extra_tools.extend(
+        harness::mcp::connect_configured(&config, &project_root)
+            .await
+            .context("failed to start configured MCP servers")?,
+    );
+    let tools = ToolRegistry::with_extra_tools(redactor.clone(), extra_tools)?;
     let tool_names = tools.names().join(", ");
 
     let selected = cli
@@ -239,9 +257,9 @@ async fn handle_command(
         }
         "/browser" => {
             if args == ["show"] {
-                println!("Browser dashboard support is added in M5.");
+                println!("{}", agent.browser_display());
             } else if args.is_empty() {
-                println!("Usage: /browser show (browser support is added in M5).");
+                println!("Usage: /browser show");
             } else {
                 bail!("usage: /browser show");
             }
@@ -317,7 +335,7 @@ fn print_help() {
     println!("/audit              show today's audit log path and recent entries");
     println!("/memory             show loaded project memory");
     println!("/provider [name]    show providers or switch provider for this session");
-    println!("/browser show       open the browser dashboard (M5)");
+    println!("/browser show       show browser control status and recent activity");
     println!("/quit               exit");
 }
 

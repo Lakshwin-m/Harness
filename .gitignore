@@ -3,3 +3,7 @@
 *.swp
 .env
 config/harness/keys.env
+
+# Dependencies
+node_modules/
+**/node_modules/

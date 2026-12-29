@@ -4,11 +4,13 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use crate::audit::{AuditLog, AuditRecord};
+use crate::context;
 use crate::memory::ProjectMemory;
 use crate::plan::{self, Plan, PlanHandle};
 use crate::prompts;
 use crate::provider::{ChatMessage, Provider, Usage};
 use crate::redact::Redactor;
+use crate::session::SessionStore;
 use crate::tools::{ToolContext, ToolRegistry};
 
 const DEFAULT_MAX_TOOL_RESULT_CHARS: usize = 6_000;
@@ -89,6 +91,7 @@ pub struct Agent {
     messages: Vec<ChatMessage>,
     session_id: String,
     plan: Option<PlanHandle>,
+    session: Option<SessionStore>,
 }
 
 impl Agent {
@@ -109,7 +112,18 @@ impl Agent {
         let system =
             prompts::system_prompt(context.project_root(), &names, memory_prompt.as_deref());
         let plan = tools.plan_handle();
-        let messages = vec![ChatMessage::system(system)];
+        let sessions_dir = audit
+            .dir()
+            .parent()
+            .map(|dir| dir.join("sessions"))
+            .unwrap_or_else(|| audit.dir().to_path_buf());
+        let session = SessionStore::new(sessions_dir, &session_id).ok();
+        let mut messages = vec![ChatMessage::system(system)];
+        if let Some(store) = &session
+            && let Ok(saved) = store.load()
+        {
+            messages.extend(saved);
+        }
         Self {
             provider,
             tools,
@@ -121,6 +135,7 @@ impl Agent {
             messages,
             session_id,
             plan,
+            session,
         }
     }
 
@@ -144,6 +159,18 @@ impl Agent {
         self.memory.display(&self.redactor)
     }
 
+    pub fn browser_display(&self) -> String {
+        let text = self
+            .tools
+            .get("browser")
+            .and_then(|tool| tool.status())
+            .unwrap_or_else(|| {
+                "Browser tools are disabled. Start harness with --browser to enable isolated Chrome control."
+                    .to_string()
+            });
+        self.redactor.redact(&text)
+    }
+
     pub fn settings(&self) -> &AgentSettings {
         &self.settings
     }
@@ -154,7 +181,9 @@ impl Agent {
         ui: &dyn AgentUi,
         approver: &dyn Approver,
     ) -> Result<AgentOutcome> {
-        self.messages.push(ChatMessage::user(user_input));
+        let user_message = ChatMessage::user(user_input);
+        self.messages.push(user_message.clone());
+        self.persist_message(&user_message)?;
         let mut run_usage = Usage::default();
         let mut last_text: Option<String> = None;
         let mut last_tool_signature: Option<String> = None;
@@ -164,6 +193,8 @@ impl Agent {
         for turn in 1..=self.settings.max_turns {
             turns = turn;
             let definitions = self.tools.definitions();
+            let request_messages =
+                context::fit_messages(&self.messages, self.settings.input_token_budget);
             let streamed = AtomicBool::new(false);
             let on_delta = |delta: &str| {
                 streamed.store(true, Ordering::Relaxed);
@@ -171,7 +202,7 @@ impl Agent {
             };
             let response = match self
                 .provider
-                .complete_streaming(self.messages.clone(), definitions, &on_delta)
+                .complete_streaming(request_messages, definitions, &on_delta)
                 .await
             {
                 Ok(response) => {
@@ -215,7 +246,9 @@ impl Agent {
             let mut tool_calls = response.tool_calls;
             if tool_calls.is_empty() {
                 let text = content.unwrap_or_default();
-                self.messages.push(ChatMessage::assistant(text.clone()));
+                let assistant_message = ChatMessage::assistant(text.clone());
+                self.messages.push(assistant_message.clone());
+                self.persist_message(&assistant_message)?;
                 return Ok(AgentOutcome {
                     text: (!text.is_empty()).then_some(text),
                     turns,
@@ -233,6 +266,9 @@ impl Agent {
                 content,
                 tool_calls.clone(),
             ));
+            if let Some(message) = self.messages.last().cloned() {
+                self.persist_message(&message)?;
+            }
 
             let mut stopped_for_loop = false;
             for call in &tool_calls {
@@ -348,7 +384,9 @@ impl Agent {
                 if ok && name == "remember" {
                     self.reload_memory();
                 }
-                self.messages.push(ChatMessage::tool(call_id, result));
+                let tool_message = ChatMessage::tool(call_id, result);
+                self.messages.push(tool_message.clone());
+                self.persist_message(&tool_message)?;
             }
 
             if stopped_for_loop {
@@ -388,6 +426,21 @@ impl Agent {
             self.memory = memory;
             self.refresh_system_prompt();
         }
+    }
+
+    fn persist_message(&self, message: &ChatMessage) -> Result<()> {
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        let mut safe = message.clone();
+        safe.content = safe.content.map(|text| self.redactor.redact(&text));
+        if let Some(calls) = &mut safe.tool_calls {
+            for call in calls {
+                call.function.arguments = self.redactor.redact(&call.function.arguments);
+                call.function.name = self.redactor.redact(&call.function.name);
+            }
+        }
+        session.append(&safe)
     }
 
     fn refresh_system_prompt(&mut self) {
@@ -1148,6 +1201,49 @@ mod tests {
         assert_eq!(tool_record["tool"], "remember");
         assert_eq!(tool_record["decision"], "allowed");
         assert!(!tool_record.to_string().contains(secret));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn persists_redacted_session_and_resumes_history() {
+        let (base, project, audit_dir) = temp_base("session-resume");
+        let secret = "sk-or-v1-session-secret-123456";
+        let redactor = Redactor::new([secret]);
+        let first = FakeProvider::new([ChatResponse::text(format!("hello {secret}"))]);
+        let mut agent = build_agent(
+            Provider::Fake(first),
+            ToolRegistry::with_builtin_tools(redactor.clone()).unwrap(),
+            &project,
+            &audit_dir,
+            AgentSettings::default(),
+            redactor.clone(),
+        );
+        agent
+            .run(&format!("remember {secret}"), &SilentUi, &DenyAll)
+            .await
+            .unwrap();
+
+        let session_path = base.join("sessions/session-test.jsonl");
+        assert!(session_path.exists());
+        let saved = fs::read_to_string(&session_path).unwrap();
+        assert!(!saved.contains(secret), "{saved}");
+        assert!(saved.contains("[REDACTED]"), "{saved}");
+
+        let second = FakeProvider::new([ChatResponse::text("resumed")]);
+        let mut resumed = build_agent(
+            Provider::Fake(second.clone()),
+            ToolRegistry::with_builtin_tools(redactor.clone()).unwrap(),
+            &project,
+            &audit_dir,
+            AgentSettings::default(),
+            redactor,
+        );
+        resumed.run("continue", &SilentUi, &DenyAll).await.unwrap();
+        let requests = second.requests();
+        let messages = &requests[0].messages;
+        assert_eq!(messages[0].role, "system");
+        assert!(messages.iter().any(|message| message.role == "assistant"
+            && message.content.as_deref() == Some("hello [REDACTED]")));
         let _ = fs::remove_dir_all(&base);
     }
 }
