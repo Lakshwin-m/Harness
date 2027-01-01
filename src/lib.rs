@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod audit;
+pub mod changes;
 pub mod config;
 pub mod context;
 pub mod mcp;

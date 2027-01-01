@@ -190,6 +190,10 @@ impl Tool for BrowserTool {
         true
     }
 
+    fn modifies_working_tree(&self) -> bool {
+        false
+    }
+
     fn approval_preview(&self, args: &Value) -> String {
         let action = args
             .get("action")
@@ -208,6 +212,14 @@ impl Tool for BrowserTool {
         preview.push('\n');
         preview.push_str(&format_arguments(args));
         preview
+    }
+
+    fn approval_reason(&self, args: &Value) -> String {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("this action");
+        format!("Do you want to allow the browser to perform `{action}`?")
     }
 
     fn status(&self) -> Option<String> {

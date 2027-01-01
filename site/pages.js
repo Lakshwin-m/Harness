@@ -3,7 +3,7 @@ const sdk = "Node.js SDK";
 const intro = "Getting started";
 
 export const brew = "brew install lakshwin/tap/harness";
-const script = "curl -fsSL https://raw.githubusercontent.com/lakshwin/Harness/master/install.sh | sh";
+export const script = "curl -fsSL https://raw.githubusercontent.com/lakshwin/Harness/master/install.sh | sh";
 export const build = `cargo build --release
 export PATH="$PWD/target/release:$PATH"
 harness --help`;

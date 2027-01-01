@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Icon } from "./icons";
 import { palette } from "./pixel";
 
-const repo = "lakshwin/Harness";
+export const repo = "lakshwin/Harness";
 const cacheKey = "github-stars";
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
@@ -50,6 +50,8 @@ const arrow = [
 
 export function StarNote() {
   const path = arrow.flatMap((row, y) => [...row].flatMap((c, x) => c === "#" ? [`M${x} ${y}h1v1h-1z`] : [])).join("");
-  return <div className="star-note" aria-hidden="true">
-    </div>;
+  return <a className="star-note" href={`https://github.com/${repo}`} target="_blank" rel="noreferrer">
+    <span>Star on GitHub</span>
+    <svg viewBox={`0 0 ${arrow[0].length} ${arrow.length}`} aria-hidden="true" shapeRendering="crispEdges"><path d={path}/></svg>
+  </a>;
 }

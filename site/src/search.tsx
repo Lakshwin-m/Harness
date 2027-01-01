@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { pages } from "../pages.js";
 import { sectionId } from "./content";
 
-export function Search({ dialogRef }) {
+export function Search({ dialogRef, base = "" }) {
   const [query,setQuery] = useState("");
   const input = useRef(null);
   const results = useRef(null);
@@ -37,6 +37,6 @@ export function Search({ dialogRef }) {
     onClick={e => {if (e.target === e.currentTarget) e.currentTarget.close();}}
     onClose={() => setQuery("")} onToggle={() => {if (dialogRef.current.open) input.current.focus();}}>
     <form method="dialog"><i/><input ref={input} autoFocus placeholder="search the docs" aria-label="Search documentation" value={query} onChange={e => setQuery(e.target.value)}/><kbd>esc</kbd></form>
-    <div id="results" ref={results}>{matches.length ? matches.map(m => <a key={m.id} href={"#"+m.hash} onClick={() => dialogRef.current.close()}>{m.title}<small>{m.sub}</small></a>) : "No matching pages."}</div>
+    <div id="results" ref={results}>{matches.length ? matches.map(m => <a key={m.id} href={base + "#" + m.hash} onClick={() => dialogRef.current.close()}>{m.title}<small>{m.sub}</small></a>) : "No matching pages."}</div>
   </dialog>;
 }

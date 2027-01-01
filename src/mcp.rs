@@ -438,6 +438,13 @@ impl Tool for McpTool {
         )
     }
 
+    fn approval_reason(&self, _args: &Value) -> String {
+        format!(
+            "Do you want to allow MCP tool `{}` from server `{}` to run?",
+            self.tool_name, self.server
+        )
+    }
+
     fn execute<'a>(&'a self, args: &'a Value, _ctx: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             ensure!(args.is_object(), "MCP tool arguments must be a JSON object");

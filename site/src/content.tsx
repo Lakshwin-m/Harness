@@ -6,10 +6,14 @@ export const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, "-");
 export const sectionId = (page, name) => `${page}-${slug(name)}`;
 
 export function Inline({ text }) {
-  return text.split(/(`[^`]+`|\[[^\]]+\]\(\w+\))/g).map((part, i) => {
+  return text.split(/(`[^`]+`|\[[^\]]+\]\([^)]+\))/g).map((part, i) => {
     if (part.startsWith("`") && part.endsWith("`")) return <code key={i}>{part.slice(1,-1)}</code>;
-    const link = part.match(/^\[([^\]]+)\]\((\w+)\)$/);
-    return link ? <a key={i} href={"#"+link[2]}>{link[1]}</a> : <Fragment key={i}>{part}</Fragment>;
+    const link = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+    if (!link) return <Fragment key={i}>{part}</Fragment>;
+    const external = link[2].startsWith("http");
+    const props = external ? { href: link[2], target: "_blank", rel: "noreferrer" }
+      : { href: /^(?:#|\/)/.test(link[2]) ? link[2] : "#" + link[2] };
+    return <a key={i} {...props}>{link[1]}</a>;
   });
 }
 

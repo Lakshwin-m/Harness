@@ -38,6 +38,10 @@ impl Tool for ReadFileTool {
         false
     }
 
+    fn modifies_working_tree(&self) -> bool {
+        false
+    }
+
     fn approval_preview(&self, args: &Value) -> String {
         format!("read_file {}", format_arguments(args))
     }

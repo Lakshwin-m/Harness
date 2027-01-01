@@ -37,6 +37,7 @@ pub struct ApprovalRequest {
     pub tool: String,
     pub arguments: Value,
     pub preview: String,
+    pub reason: String,
 }
 
 pub trait Approver: Send + Sync {
@@ -58,6 +59,7 @@ pub trait AgentUi: Send + Sync {
     fn plan_updated(&self, _plan: &Plan) {}
     fn tool_call(&self, _name: &str, _arguments: &Value) {}
     fn tool_result(&self, _name: &str, _ok: bool, _text: &str) {}
+    fn edit_diff(&self, _diff: &str) {}
     fn notice(&self, _message: &str) {}
 }
 
@@ -173,6 +175,10 @@ impl Agent {
 
     pub fn settings(&self) -> &AgentSettings {
         &self.settings
+    }
+
+    pub fn project_root(&self) -> &std::path::Path {
+        self.context.project_root()
     }
 
     pub async fn run(
@@ -355,6 +361,7 @@ impl Agent {
                         tool: name.clone(),
                         arguments: arguments.clone(),
                         preview: tool.approval_preview(&arguments),
+                        reason: tool.approval_reason(&arguments),
                     };
                     if !approver.approve(&request) {
                         let result = "Error: user denied permission to run this tool.".to_string();
@@ -365,6 +372,9 @@ impl Agent {
                     }
                 }
 
+                let snapshot = tool
+                    .modifies_working_tree()
+                    .then(|| crate::changes::EditSnapshot::capture(self.context.project_root()));
                 let (ok, raw_result) = match tool.execute(&arguments, &self.context).await {
                     Ok(output) => (true, output),
                     Err(error) => (false, format!("Error: {error:#}")),
@@ -375,6 +385,11 @@ impl Agent {
                 ));
                 self.record_tool_call(&name, arguments, "allowed", &result)?;
                 ui.tool_result(&name, ok, &result);
+                if let Some(snapshot) = snapshot
+                    && let Some(diff) = snapshot.diff()
+                {
+                    ui.edit_diff(&self.redactor.redact(&diff));
+                }
                 if ok
                     && name == "update_plan"
                     && let Some(plan) = self.plan.as_ref()
@@ -419,6 +434,40 @@ impl Agent {
             usage: run_usage,
             stop_reason: StopReason::MaxTurns,
         })
+    }
+
+    pub fn repair_interrupted_run(&mut self) -> Result<()> {
+        let start = self
+            .messages
+            .iter()
+            .rposition(|message| message.role == "user")
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let Some(relative) = self.messages[start..]
+            .iter()
+            .rposition(|message| message.role == "assistant" && message.tool_calls.is_some())
+        else {
+            return Ok(());
+        };
+        let assistant_index = start + relative;
+        let calls = self.messages[assistant_index]
+            .tool_calls
+            .clone()
+            .unwrap_or_default();
+        let answered: Vec<String> = self.messages[assistant_index + 1..]
+            .iter()
+            .filter(|message| message.role == "tool")
+            .filter_map(|message| message.tool_call_id.clone())
+            .collect();
+        for call in calls {
+            if answered.contains(&call.id) {
+                continue;
+            }
+            let message = ChatMessage::tool(call.id, "Error: run interrupted by user.");
+            self.persist_message(&message)?;
+            self.messages.push(message);
+        }
+        Ok(())
     }
 
     fn reload_memory(&mut self) {
@@ -535,7 +584,9 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{ChatResponse, FakeProvider, ToolDefinition};
+    use crate::provider::{
+        ChatMessage, ChatResponse, FakeProvider, FunctionCall, ToolCall, ToolDefinition,
+    };
     use crate::tools::{Tool, ToolContext, ToolFuture};
     use serde_json::json;
     use std::fs;
@@ -699,6 +750,73 @@ mod tests {
                 Ok("executed".to_string())
             })
         }
+    }
+
+    #[test]
+    fn repairs_dangling_tool_calls_after_cancellation() {
+        let (base, project, audit_dir) = temp_base("repair-interrupted");
+        let fake = FakeProvider::new([ChatResponse::text("unused")]);
+        let mut agent = build_agent(
+            Provider::Fake(fake),
+            ToolRegistry::with_read_file().unwrap(),
+            &project,
+            &audit_dir,
+            AgentSettings::default(),
+            Redactor::default(),
+        );
+        agent.messages.push(ChatMessage::user("cancel me"));
+        agent.messages.push(ChatMessage::assistant_with_tools(
+            None,
+            vec![
+                ToolCall {
+                    id: "call_1".to_string(),
+                    r#type: "function".to_string(),
+                    function: FunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: "{\"path\":\"a.txt\"}".to_string(),
+                    },
+                },
+                ToolCall {
+                    id: "call_2".to_string(),
+                    r#type: "function".to_string(),
+                    function: FunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: "{\"path\":\"b.txt\"}".to_string(),
+                    },
+                },
+            ],
+        ));
+        agent.messages.push(ChatMessage::tool(
+            "call_1",
+            "Error: run interrupted by user.",
+        ));
+
+        agent.repair_interrupted_run().unwrap();
+        let tool_messages: Vec<&ChatMessage> = agent
+            .messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .collect();
+        assert_eq!(tool_messages.len(), 2);
+        assert_eq!(tool_messages[1].tool_call_id.as_deref(), Some("call_2"));
+        assert!(
+            tool_messages[1]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("interrupted")
+        );
+
+        agent.repair_interrupted_run().unwrap();
+        assert_eq!(
+            agent
+                .messages
+                .iter()
+                .filter(|message| message.role == "tool")
+                .count(),
+            2
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

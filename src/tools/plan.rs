@@ -64,6 +64,10 @@ impl Tool for UpdatePlanTool {
         false
     }
 
+    fn modifies_working_tree(&self) -> bool {
+        false
+    }
+
     fn approval_preview(&self, args: &Value) -> String {
         format!("update_plan {}", format_arguments(args))
     }

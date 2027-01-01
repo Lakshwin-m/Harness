@@ -51,12 +51,20 @@ pub trait Tool: Send + Sync {
     fn requires_approval(&self, args: &Value) -> bool;
     fn approval_preview(&self, args: &Value) -> String;
 
+    fn approval_reason(&self, _args: &Value) -> String {
+        format!("Do you want to allow {} to run?", self.name())
+    }
+
     fn plan_handle(&self) -> Option<PlanHandle> {
         None
     }
 
     fn status(&self) -> Option<String> {
         None
+    }
+
+    fn modifies_working_tree(&self) -> bool {
+        true
     }
 
     fn execute<'a>(&'a self, args: &'a Value, ctx: &'a ToolContext) -> ToolFuture<'a>;

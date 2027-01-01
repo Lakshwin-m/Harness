@@ -4,8 +4,12 @@ import { Header, Footer } from "./navigation";
 import { Search } from "./search";
 import { Docs } from "./docs";
 import { Hero } from "./hero";
+import { Intro } from "./intro";
+import { Bento } from "./bento";
+import { Faq } from "./faq";
+import { CallToAction } from "./cta";
 
-export function App() {
+function useSite() {
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -21,6 +25,21 @@ export function App() {
     setTheme(next);
   }
   const openSearch = () => dialog.current?.showModal();
-  return <><Header onTheme={toggleTheme} onSearch={openSearch}/>
-    <main><Hero/><Docs onSearch={openSearch}/></main><Footer/><Search dialogRef={dialog}/></>;
+  return { onTheme: toggleTheme, onSearch: openSearch, dialog };
+}
+
+export function Landing() {
+  const site = useSite();
+  return <><a className="skip" href="#main">Skip to content</a>
+    <Header base="/docs" {...site}/>
+    <main id="main"><Hero/><Intro/><Bento/><Faq/><CallToAction/></main>
+    <Footer base="/docs"/><Search dialogRef={site.dialog} base="/docs"/></>;
+}
+
+export function DocsApp() {
+  const site = useSite();
+  return <><a className="skip" href="#main">Skip to content</a>
+    <Header {...site}/>
+    <main id="main"><Docs onSearch={site.onSearch}/></main>
+    <Footer/><Search dialogRef={site.dialog}/></>;
 }

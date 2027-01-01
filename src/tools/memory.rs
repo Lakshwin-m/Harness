@@ -45,6 +45,10 @@ impl Tool for RememberTool {
         true
     }
 
+    fn modifies_working_tree(&self) -> bool {
+        false
+    }
+
     fn approval_preview(&self, args: &Value) -> String {
         let content = args
             .get("content")
@@ -55,6 +59,10 @@ impl Tool for RememberTool {
             clip_chars(content, 1_000),
             format_arguments(args)
         ))
+    }
+
+    fn approval_reason(&self, _args: &Value) -> String {
+        "Do you want to allow Harness to update the project memory?".to_string()
     }
 
     fn execute<'a>(&'a self, args: &'a Value, ctx: &'a ToolContext) -> ToolFuture<'a> {

@@ -1,4 +1,4 @@
-# Harness
+# Harness - Terminal Coding
 A light weight agentic Harness built in Rust with a proper Sandbox and MCP tool calling
 
 ## Status
@@ -89,10 +89,12 @@ Interactive terminals open the full-screen TUI by default. Pass `--no-tui`, or p
 - `Shift+Enter`, `Alt+Enter`, or `Ctrl+J` — insert a newline
 - `↑` / `↓` — browse input history
 - `PgUp` / `PgDn` or `Shift+↑` / `Shift+↓` — scroll the transcript
-- `Ctrl+C` — clear the composer; press twice within two seconds to quit
+- `Ctrl+End` — jump back to the latest transcript output after scrolling up
+- `Ctrl+O` — open the latest tool output; `↑`/`↓`/`PgUp`/`PgDn` scroll and `Esc` closes
+- `Ctrl+C` — clear the composer; cancel the active run; press twice within two seconds to quit when idle
 - `Esc` — clear the composer
 - `Home`, `End`, `Ctrl+A`/`Ctrl+E`, `Ctrl+U`, `Ctrl+K`, `Ctrl+W` — line editing shortcuts supported by the composer
-- Approval modal: `y` allows, `n` or `Esc` denies
+- Approval modal: shows the full redacted tool details; `↑`/`↓`/`PgUp`/`PgDn` scroll, `y` allows once, and `n` or `Esc` denies. No persistent permission is granted.
 
 The header shows provider, model, project directory, available tools, and session ID. The status bar shows connection/activity, request/token counts, and keyboard hints. The composer supports bracketed paste and soft wrapping. `NO_COLOR=1` switches the TUI to a monochrome theme using bold and dim text instead of color.
 
@@ -101,6 +103,7 @@ Chat commands:
 - `/provider [name]` — show providers or validate and switch for this session
 - `/audit` — show today's audit log path and recent entries
 - `/plan` — show the active plan
+- `/diff` — open a read-only, scrollable preview of staged and unstaged Git changes with styled file/hunk/added/removed lines
 - `/clear` — clear the TUI transcript
 - `/memory` — show loaded project memory
 - `/browser show` — show whether browser control is enabled and recent browser activity

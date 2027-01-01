@@ -349,6 +349,7 @@ impl Approver for CliApprover {
             "\nApproval required: {}",
             self.redactor.redact(&request.tool)
         );
+        println!("Reason: {}", self.redactor.redact(&request.reason));
         println!("{}", self.redactor.redact(&request.preview));
         if !io::stdin().is_terminal() {
             println!("Non-interactive input; approval denied by default.");

@@ -1,27 +1,25 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use ansi_to_tui::IntoText;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
 use super::input::Composer;
 use super::markdown::render_markdown;
 use super::theme::Theme;
+use crate::changes::{ChangeSet, DiffLine, DiffLineKind, parse_unified_diff};
 use crate::plan::{Plan, StepStatus};
-
-const LAMB_OPEN: &str = include_str!("lamb-mono-open.ans");
-const LAMB_BLINK: &str = include_str!("lamb-mono-blink.ans");
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const HELP_ITEMS: &[(&str, &str)] = &[
     ("/help", "show commands and keys"),
     ("/clear", "clear the transcript"),
     ("/plan", "show the active plan"),
+    ("/diff", "preview Git changes without modifying files"),
     ("/audit", "show today's audit path and recent entries"),
     ("/provider [name]", "show providers or switch provider"),
     ("/memory", "show loaded project memory"),
@@ -37,7 +35,9 @@ const KEY_ITEMS: &[(&str, &str)] = &[
     ("↑ / ↓", "browse input history"),
     ("PgUp / PgDn", "scroll the transcript"),
     ("Shift+Up/Down", "scroll one step"),
-    ("Ctrl+C", "clear input; press twice to quit"),
+    ("Ctrl+End", "jump the transcript to the latest output"),
+    ("Ctrl+O", "open the latest tool output"),
+    ("Ctrl+C", "clear input; cancel a run; press twice to quit"),
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -65,8 +65,10 @@ pub(crate) enum TuiEvent {
         ok: bool,
         text: String,
     },
+    Edit(String),
     Notice(String),
     PlanUpdated(Plan),
+    Changes(ChangeSet),
     Info(String),
     Error(String),
     ProviderChanged {
@@ -77,10 +79,20 @@ pub(crate) enum TuiEvent {
     Idle,
     Approval {
         tool: String,
+        reason: String,
+        command: Option<String>,
         preview: String,
-        respond: std::sync::mpsc::Sender<bool>,
+        scope_label: String,
+        respond: std::sync::mpsc::Sender<ApprovalResponse>,
     },
     Fatal(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalResponse {
+    AllowOnce,
+    AllowAlways,
+    Deny,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +101,7 @@ pub(crate) enum UiAction {
     Quit,
     Prompt(String),
     Command(String),
+    Cancel,
 }
 
 pub(crate) struct InitialInfo {
@@ -120,6 +133,10 @@ enum Entry {
         arguments: String,
         result: Option<ToolResult>,
     },
+    Edit {
+        diff: String,
+        parsed: Vec<DiffLine>,
+    },
     Notice(String),
     Error(String),
     Info(String),
@@ -128,8 +145,29 @@ enum Entry {
 
 struct PendingApproval {
     tool: String,
+    reason: String,
+    command: Option<String>,
     preview: String,
-    respond: std::sync::mpsc::Sender<bool>,
+    scope_label: String,
+    respond: std::sync::mpsc::Sender<ApprovalResponse>,
+}
+
+enum OverlayKind {
+    Output {
+        title: String,
+        content: String,
+    },
+    Diff {
+        summary: String,
+        diff: String,
+        parsed: Vec<DiffLine>,
+        notice: Option<String>,
+    },
+}
+
+struct Overlay {
+    kind: OverlayKind,
+    scroll: usize,
 }
 
 pub(crate) struct App {
@@ -154,12 +192,16 @@ pub(crate) struct App {
     last_transcript_height: u16,
     streaming_index: Option<usize>,
     pending_approval: Option<PendingApproval>,
+    approval_scroll: usize,
+    approval_selected: usize,
+    overlay: Option<Overlay>,
+    unseen_lines: usize,
+    cancelling: bool,
     stats: SessionStats,
     should_quit: bool,
     fatal: Option<String>,
     ctrl_c_armed: Option<Instant>,
     hint: Option<(String, Instant)>,
-    lamb_frames: [Text<'static>; 2],
 }
 
 impl App {
@@ -191,19 +233,16 @@ impl App {
             last_transcript_height: 0,
             streaming_index: None,
             pending_approval: None,
+            approval_scroll: 0,
+            approval_selected: 0,
+            overlay: None,
+            unseen_lines: 0,
+            cancelling: false,
             stats: SessionStats::default(),
             should_quit: false,
             fatal: None,
             ctrl_c_armed: None,
             hint: None,
-            lamb_frames: [
-                LAMB_OPEN
-                    .into_text()
-                    .expect("embedded open lamb mascot must be valid ANSI"),
-                LAMB_BLINK
-                    .into_text()
-                    .expect("embedded blinking lamb mascot must be valid ANSI"),
-            ],
         }
     }
 
@@ -237,6 +276,7 @@ impl App {
         self.busy = true;
         self.busy_label = label.into();
         self.busy_since = Instant::now();
+        self.cancelling = false;
         self.hint = None;
     }
 
@@ -247,6 +287,7 @@ impl App {
     fn push_local(&mut self, entry: Entry) {
         self.entries.push(entry);
         self.scroll_offset = 0;
+        self.unseen_lines = 0;
     }
 
     fn push_error(&mut self, message: impl Into<String>) {
@@ -271,6 +312,9 @@ impl App {
         }
         if self.pending_approval.is_some() {
             return self.handle_approval_key(key);
+        }
+        if self.overlay.is_some() {
+            return self.handle_overlay_key(key);
         }
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -298,6 +342,14 @@ impl App {
             }
             KeyCode::Down if shift => {
                 self.scroll_down(3);
+                return UiAction::None;
+            }
+            KeyCode::End if ctrl => {
+                self.scroll_to_latest();
+                return UiAction::None;
+            }
+            KeyCode::Char('o') if ctrl => {
+                self.open_latest_output();
                 return UiAction::None;
             }
             _ => {}
@@ -353,6 +405,15 @@ impl App {
             self.hint = None;
             return UiAction::None;
         }
+        if self.busy {
+            if self.cancelling {
+                self.set_hint("Cancellation requested — waiting for the agent to stop");
+                return UiAction::None;
+            }
+            self.cancelling = true;
+            self.set_hint("Cancelling current run…");
+            return UiAction::Cancel;
+        }
         if self
             .ctrl_c_armed
             .is_some_and(|since| since.elapsed() <= Duration::from_secs(2))
@@ -365,19 +426,109 @@ impl App {
         UiAction::None
     }
 
-    fn handle_approval_key(&mut self, key: KeyEvent) -> UiAction {
+    fn handle_overlay_key(&mut self, key: KeyEvent) -> UiAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                if let Some(pending) = self.pending_approval.take() {
-                    let _ = pending.respond.send(true);
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => self.overlay = None,
+            KeyCode::Char('c') if ctrl => self.overlay = None,
+            KeyCode::Up => self.scroll_overlay(-1),
+            KeyCode::Down => self.scroll_overlay(1),
+            KeyCode::PageUp => self.scroll_overlay(-10),
+            KeyCode::PageDown => self.scroll_overlay(10),
+            KeyCode::Home => {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.scroll = 0;
                 }
+            }
+            KeyCode::End => {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.scroll = usize::MAX;
+                }
+            }
+            _ => {}
+        }
+        UiAction::None
+    }
+
+    fn scroll_overlay(&mut self, delta: isize) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if delta < 0 {
+            overlay.scroll = overlay.scroll.saturating_sub(delta.unsigned_abs());
+        } else {
+            overlay.scroll = overlay.scroll.saturating_add(delta.unsigned_abs());
+        }
+    }
+
+    fn open_latest_output(&mut self) {
+        let Some((title, content)) = self.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Tool {
+                name,
+                result: Some(result),
+                ..
+            } => Some((name.clone(), result.text.clone())),
+            _ => None,
+        }) else {
+            self.set_hint("No tool output to show yet");
+            return;
+        };
+        self.overlay = Some(Overlay {
+            kind: OverlayKind::Output { title, content },
+            scroll: 0,
+        });
+    }
+
+    fn scroll_to_latest(&mut self) {
+        self.scroll_offset = 0;
+        self.unseen_lines = 0;
+    }
+
+    fn answer_approval(&mut self, response: ApprovalResponse) {
+        if let Some(pending) = self.pending_approval.take() {
+            let _ = pending.respond.send(response);
+        }
+        self.approval_scroll = 0;
+        self.approval_selected = 0;
+        self.hint = None;
+    }
+
+    fn handle_approval_key(&mut self, key: KeyEvent) -> UiAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Up if !ctrl => {
+                self.approval_selected = self.approval_selected.saturating_sub(1);
+            }
+            KeyCode::Down if !ctrl => {
+                self.approval_selected = (self.approval_selected + 1).min(2);
+            }
+            KeyCode::Char('1') => self.answer_approval(ApprovalResponse::AllowOnce),
+            KeyCode::Char('2') => self.answer_approval(ApprovalResponse::AllowAlways),
+            KeyCode::Char('3') => self.answer_approval(ApprovalResponse::Deny),
+            KeyCode::Enter => {
+                let response = match self.approval_selected {
+                    0 => ApprovalResponse::AllowOnce,
+                    1 => ApprovalResponse::AllowAlways,
+                    _ => ApprovalResponse::Deny,
+                };
+                self.answer_approval(response);
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.answer_approval(ApprovalResponse::AllowOnce);
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                self.answer_approval(ApprovalResponse::AllowAlways);
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                if let Some(pending) = self.pending_approval.take() {
-                    let _ = pending.respond.send(false);
-                }
+                self.answer_approval(ApprovalResponse::Deny);
             }
-            _ => self.set_hint("Approval pending: press y to allow or n to deny"),
+            KeyCode::Char('c') if ctrl => self.answer_approval(ApprovalResponse::Deny),
+            KeyCode::PageUp => self.approval_scroll = self.approval_scroll.saturating_sub(8),
+            KeyCode::PageDown => self.approval_scroll = self.approval_scroll.saturating_add(8),
+            KeyCode::Home => self.approval_scroll = 0,
+            KeyCode::End => self.approval_scroll = usize::MAX,
+            _ => self
+                .set_hint("Use ↑/↓ and Enter, or y to allow once, p to always allow, Esc to deny"),
         }
         UiAction::None
     }
@@ -407,7 +558,7 @@ impl App {
             self.entries.push(Entry::User {
                 text: trimmed.clone(),
             });
-            self.scroll_offset = 0;
+            self.scroll_to_latest();
             self.start_busy("Thinking");
             return UiAction::Prompt(trimmed);
         }
@@ -455,6 +606,14 @@ impl App {
                 }
                 UiAction::None
             }
+            "/diff" => {
+                if !args.is_empty() {
+                    self.push_error("usage: /diff");
+                    return UiAction::None;
+                }
+                self.start_busy("Loading diff");
+                UiAction::Command("/diff".to_string())
+            }
             "/memory" => {
                 self.start_busy("Working");
                 UiAction::Command("/memory".to_string())
@@ -490,6 +649,9 @@ impl App {
 
     fn scroll_down(&mut self, amount: usize) {
         self.scroll_offset = self.scroll_offset.saturating_sub(amount);
+        if self.scroll_offset == 0 {
+            self.unseen_lines = 0;
+        }
     }
 
     pub fn on_event(&mut self, event: TuiEvent) {
@@ -505,6 +667,7 @@ impl App {
                 self.tools = tools;
                 self.session_id = session_id;
                 self.busy = false;
+                self.cancelling = false;
                 self.hint = None;
             }
             TuiEvent::AssistantText(text) => {
@@ -547,6 +710,24 @@ impl App {
                 }
             }
             TuiEvent::Notice(message) => self.entries.push(Entry::Notice(message)),
+            TuiEvent::Edit(diff) => {
+                self.finish_streaming();
+                let parsed = parse_unified_diff(&diff);
+                self.entries.push(Entry::Edit { diff, parsed });
+            }
+            TuiEvent::Changes(changes) => {
+                self.finish_streaming();
+                self.cancelling = false;
+                self.overlay = Some(Overlay {
+                    kind: OverlayKind::Diff {
+                        parsed: parse_unified_diff(&changes.diff),
+                        summary: changes.summary,
+                        diff: changes.diff,
+                        notice: changes.notice,
+                    },
+                    scroll: 0,
+                });
+            }
             TuiEvent::PlanUpdated(plan) => {
                 if plan.is_empty() {
                     if self.plan.take().is_some() {
@@ -560,6 +741,7 @@ impl App {
             TuiEvent::Info(text) => self.entries.push(Entry::Info(text)),
             TuiEvent::Error(message) => {
                 self.finish_streaming();
+                self.cancelling = false;
                 self.entries.push(Entry::Error(message));
             }
             TuiEvent::ProviderChanged { provider, model } => {
@@ -570,18 +752,27 @@ impl App {
             TuiEvent::Idle => {
                 self.finish_streaming();
                 self.busy = false;
+                self.cancelling = false;
                 self.hint = None;
             }
             TuiEvent::Approval {
                 tool,
+                reason,
+                command,
                 preview,
+                scope_label,
                 respond,
             } => {
                 self.pending_approval = Some(PendingApproval {
                     tool,
+                    reason,
+                    command,
                     preview,
+                    scope_label,
                     respond,
                 });
+                self.approval_scroll = 0;
+                self.approval_selected = 0;
                 self.hint = None;
             }
             TuiEvent::Fatal(message) => {
@@ -643,58 +834,6 @@ impl App {
         }
     }
 
-    #[allow(dead_code)]
-    fn welcome_lines(&self) -> Vec<Line<'static>> {
-        let theme = self.theme;
-        vec![
-            Line::from(vec![
-                Span::styled(">_ ", theme.brand()),
-                Span::styled("Harness", theme.heading()),
-                Span::styled(format!("  v{}", self.version), theme.dim()),
-            ]),
-            Line::from(""),
-            Line::from(Span::styled(
-                "A terminal coding agent with approvals and an audit log.",
-                theme.dim(),
-            )),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled("model      ", theme.dim()),
-                Span::styled(self.model.clone(), theme.bold()),
-                Span::styled(format!("  ({})", self.provider), theme.dim()),
-            ]),
-            Line::from(vec![
-                Span::styled("directory  ", theme.dim()),
-                Span::styled(self.project_root.display().to_string(), Style::default()),
-            ]),
-            Line::from(vec![
-                Span::styled("tools      ", theme.dim()),
-                Span::styled(self.tools.clone(), Style::default()),
-            ]),
-            Line::from(vec![
-                Span::styled("session    ", theme.dim()),
-                Span::styled(self.session_id.clone(), theme.dim()),
-            ]),
-            Line::from(""),
-            Line::from(Span::styled("─".repeat(48), theme.dim())),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled("› ", theme.accent_bold()),
-                Span::styled(
-                    "Ask Harness to inspect files, explain code, or make a plan.",
-                    theme.bold(),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("› ", theme.accent_bold()),
-                Span::styled(
-                    "Type /help for commands, or /provider to switch models.",
-                    theme.dim(),
-                ),
-            ]),
-        ]
-    }
-
     fn transcript_lines(&self) -> Vec<Line<'static>> {
         let theme = self.theme;
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -708,7 +847,7 @@ impl App {
                         let prefix = if line_index == 0 {
                             Span::styled("› ", theme.accent_bold())
                         } else {
-                            Span::raw("  ")
+                            Span::styled("  ", theme.dim())
                         };
                         lines.push(Line::from(vec![
                             prefix,
@@ -746,12 +885,13 @@ impl App {
                     result,
                 } => {
                     let mut call = vec![
-                        Span::styled("● ", theme.bullet()),
+                        Span::styled("▸ ", theme.tool()),
                         Span::styled(name.clone(), theme.bold()),
                     ];
-                    if !arguments.is_empty() {
+                    let summary = format_tool_arguments(name, arguments);
+                    if !summary.is_empty() {
                         call.push(Span::raw(" "));
-                        call.push(Span::styled(arguments.clone(), theme.dim()));
+                        call.push(Span::styled(summary, theme.dim()));
                     }
                     lines.push(Line::from(call));
                     match result {
@@ -776,6 +916,9 @@ impl App {
                             ]));
                         }
                     }
+                }
+                Entry::Edit { diff, parsed } => {
+                    lines.extend(render_edit_lines(diff, parsed, &theme));
                 }
                 Entry::Notice(text) => {
                     for (line_index, part) in text.split('\n').enumerate() {
@@ -901,19 +1044,50 @@ impl App {
         } else {
             None
         };
+        let page_margin = if area.width >= 64 { 2 } else { 1 };
+        let header_area = header_area.inner(Margin {
+            horizontal: 1,
+            vertical: 0,
+        });
+        let sep_area = sep_area.inner(Margin {
+            horizontal: page_margin,
+            vertical: 0,
+        });
+        let plan_area = plan_area.map(|area| {
+            area.inner(Margin {
+                horizontal: page_margin,
+                vertical: 0,
+            })
+        });
+        let composer_area = composer_area.inner(Margin {
+            horizontal: page_margin,
+            vertical: 0,
+        });
+        let status_area = status_area.inner(Margin {
+            horizontal: page_margin,
+            vertical: 0,
+        });
+        let footer_area = footer_area.map(|area| {
+            area.inner(Margin {
+                horizontal: page_margin,
+                vertical: 0,
+            })
+        });
 
         self.draw_header(frame, header_area);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "─".repeat(sep_area.width as usize),
-                theme.dim(),
-            ))),
-            sep_area,
-        );
+        if sep_area.width > 0 {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "─".repeat(sep_area.width as usize),
+                    theme.faint(),
+                ))),
+                sep_area,
+            );
+        }
 
         let transcript_inner = if transcript_area.height >= 4 && transcript_area.width >= 8 {
             transcript_area.inner(Margin {
-                horizontal: 2,
+                horizontal: page_margin,
                 vertical: 1,
             })
         } else {
@@ -927,15 +1101,24 @@ impl App {
             if self.entries.is_empty() {
                 self.draw_welcome_panel(frame, transcript_inner);
                 self.last_max_scroll = 0;
+                self.unseen_lines = 0;
             } else {
                 let paragraph =
                     Paragraph::new(Text::from(self.transcript_lines())).wrap(Wrap { trim: false });
                 let max_scroll = paragraph
                     .line_count(transcript_inner.width)
                     .saturating_sub(transcript_inner.height as usize);
+                if max_scroll > self.last_max_scroll && self.scroll_offset > 0 {
+                    let added = max_scroll - self.last_max_scroll;
+                    self.scroll_offset = (self.scroll_offset + added).min(max_scroll);
+                    self.unseen_lines = self.unseen_lines.saturating_add(added).min(9999);
+                }
                 self.last_max_scroll = max_scroll;
                 if self.scroll_offset > max_scroll {
                     self.scroll_offset = max_scroll;
+                }
+                if max_scroll == 0 {
+                    self.unseen_lines = 0;
                 }
                 let scroll = max_scroll.saturating_sub(self.scroll_offset);
                 frame.render_widget(
@@ -948,23 +1131,7 @@ impl App {
         if let (Some(plan_area), Some(plan)) = (plan_area, self.plan.as_ref()) {
             let block = Block::bordered()
                 .border_type(BorderType::Rounded)
-                .border_style(theme.dim())
-                .title(Line::from(vec![
-                    Span::styled(" Plan ", theme.accent_bold()),
-                    Span::styled(
-                        format!("Â· {}/{} done ", plan.completed_steps(), plan.steps.len()),
-                        theme.dim(),
-                    ),
-                ]));
-            let content_h = plan_area.height.saturating_sub(2) as usize;
-            let lines = plan_lines(plan, content_h, plan_area.width, &theme);
-            frame.render_widget(Paragraph::new(Text::from(lines)).block(block), plan_area);
-        }
-
-        if let (Some(plan_area), Some(plan)) = (plan_area, self.plan.as_ref()) {
-            let block = Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(theme.dim())
+                .border_style(theme.faint())
                 .title(Line::from(vec![
                     Span::styled(" Plan ", theme.accent_bold()),
                     Span::styled(
@@ -980,7 +1147,7 @@ impl App {
         let composer_block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(theme.border(true))
-            .title(Line::from(Span::styled(" Message ", theme.dim())));
+            .title(Line::from(Span::styled(" Message ", theme.accent())));
         let composer_inner = composer_block.inner(composer_area);
         frame.render_widget(composer_block, composer_area);
         if composer_inner.width > 0 && composer_inner.height > 0 {
@@ -1019,98 +1186,208 @@ impl App {
         }
 
         self.draw_status(frame, status_area, footer_area);
+        if self.overlay.is_some() {
+            self.draw_overlay(frame);
+        }
         if self.pending_approval.is_some() {
             self.draw_approval(frame);
         }
     }
 
-    fn draw_welcome_panel(&self, frame: &mut Frame, area: Rect) {
+    fn draw_overlay(&mut self, frame: &mut Frame) {
         let theme = self.theme;
-        let width = area.width.clamp(1, 112);
-        let height = area.height.clamp(1, 28);
-        let panel = Rect::new(
-            area.x + area.width.saturating_sub(width) / 2,
-            area.y + area.height.saturating_sub(height) / 2,
-            width,
-            height,
-        );
+        let area = frame.area();
+        let width = area
+            .width
+            .saturating_sub(4)
+            .clamp(24, 110)
+            .min(area.width.saturating_sub(2));
+        let height = area.height.saturating_sub(2).max(8).min(area.height);
+        let x = area.x + area.width.saturating_sub(width) / 2;
+        let y = area.y + area.height.saturating_sub(height) / 2;
+        let modal = Rect::new(x, y, width, height);
+        frame.render_widget(Clear, modal);
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        let (prefix, title) = match &overlay.kind {
+            OverlayKind::Output { title, .. } => (" Tool output: ", title.clone()),
+            OverlayKind::Diff { .. } => (" Changes: ", "read-only Git preview".to_string()),
+        };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(theme.dim())
+            .border_style(theme.accent())
             .title(Line::from(vec![
-                Span::styled(" Harness ", theme.accent_bold()),
-                Span::styled(format!("v{} ", self.version), theme.dim()),
+                Span::styled(prefix, theme.accent_bold()),
+                Span::styled(title, theme.bold()),
+                Span::styled(" ", theme.dim()),
             ]));
-        let inner = block.inner(panel);
-        frame.render_widget(block, panel);
+        let inner = block.inner(modal).inner(Margin {
+            horizontal: 1,
+            vertical: 0,
+        });
+        frame.render_widget(block, modal);
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-
-        let columns = Layout::horizontal([Constraint::Length(58), Constraint::Min(1)]).split(inner);
-        let frame_index = if matches!(self.tick % 16, 5 | 6 | 11) {
-            1
-        } else {
-            0
+        let lines: Vec<Line<'static>> = match &overlay.kind {
+            OverlayKind::Output { content, .. } => {
+                if content.is_empty() {
+                    vec![Line::from(Span::styled("(no output)", theme.dim()))]
+                } else {
+                    content
+                        .lines()
+                        .map(|line| Line::from(line.to_string()))
+                        .collect()
+                }
+            }
+            OverlayKind::Diff {
+                summary,
+                diff,
+                parsed,
+                notice,
+            } => render_diff_lines(
+                summary,
+                diff,
+                parsed,
+                notice.as_deref(),
+                inner.width,
+                &theme,
+            ),
         };
-        let bob = if self.tick % 12 == 6 { 1 } else { 0 };
-        let mascot_area = Rect::new(
-            columns[0].x,
-            columns[0].y + bob,
-            columns[0].width,
-            columns[0].height.saturating_sub(bob),
-        )
-        .intersection(columns[0]);
+        let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+        let max_scroll = paragraph
+            .line_count(inner.width)
+            .saturating_sub(inner.height as usize);
+        overlay.scroll = overlay.scroll.min(max_scroll);
         frame.render_widget(
-            Paragraph::new(self.lamb_frames[frame_index].clone()).alignment(Alignment::Center),
-            mascot_area,
+            paragraph.scroll((overlay.scroll.min(u16::MAX as usize) as u16, 0)),
+            inner,
         );
+    }
 
-        let right = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(columns[1]);
-        let recent = vec![
-            Line::from(Span::styled("Recent activity", theme.heading())),
-            Line::from(Span::styled("Ready for a new session", theme.dim())),
-            Line::from(Span::styled("Project loaded", theme.dim())),
-            Line::from(Span::styled(self.project_label.clone(), theme.dim())),
+    fn draw_welcome_panel(&self, frame: &mut Frame, area: Rect) {
+        let theme = self.theme;
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let width = area.width.min(94);
+        let x = area.x + area.width.saturating_sub(width) / 2;
+        let top = area.y + (area.height.saturating_sub(13) / 3).min(3);
+        let header_lines = vec![
+            Line::from(vec![
+                Span::styled("◆ ", theme.accent_bold()),
+                Span::styled("Harness", theme.heading()),
+                Span::styled(format!("  v{}", self.version), theme.dim()),
+            ]),
             Line::from(Span::styled(
-                format!("{} / {}", self.provider, self.model),
+                "A focused coding agent for your terminal.",
                 theme.dim(),
             )),
-            Line::from(Span::styled("/resume for more", theme.dim())),
+            Line::from(""),
+            Line::from(Span::styled("─".repeat(width as usize), theme.faint())),
+            Line::from(""),
         ];
-        let whats_new = vec![
-            Line::from(Span::styled("What's new", theme.heading())),
-            Line::from(Span::styled("Built in Rust", theme.dim())),
-            Line::from(Span::styled("Approvals and audit log", theme.dim())),
-            Line::from(Span::styled("Type /help for commands", theme.dim())),
+        let available_header = area.y + area.height - top;
+        let header_height = (header_lines.len() as u16).min(available_header);
+        if header_height > 0 {
+            frame.render_widget(
+                Paragraph::new(Text::from(header_lines)),
+                Rect::new(x, top, width, header_height),
+            );
+        }
+        let sections_y = top.saturating_add(5);
+        let area_bottom = area.y + area.height;
+        if sections_y >= area_bottom {
+            return;
+        }
+        let sections = Rect::new(x, sections_y, width, area_bottom - sections_y);
+        let value_budget = if width >= 72 {
+            ((width as usize * 44) / 100).saturating_sub(13).max(10)
+        } else {
+            (width as usize).saturating_sub(13).max(8)
+        };
+        let kv = |label: &str, value: String, style: Style| -> Line<'static> {
+            Line::from(vec![
+                Span::styled(format!("  {label:<9}"), theme.dim()),
+                Span::styled(truncate_chars(&value, value_budget), style),
+            ])
+        };
+        let workspace = vec![
+            Line::from(Span::styled("Workspace", theme.heading())),
+            kv(
+                "project",
+                self.project_root.display().to_string(),
+                Style::default(),
+            ),
+            kv("provider", self.provider.clone(), Style::default()),
+            kv("model", self.model.clone(), theme.bold()),
+            kv("session", self.session_id.clone(), theme.dim()),
+            kv("tools", self.tools.clone(), theme.dim()),
         ];
-        frame.render_widget(Paragraph::new(Text::from(recent)), right[0]);
-        frame.render_widget(Paragraph::new(Text::from(whats_new)), right[1]);
+        let cmd = |name: &str, description: &str| -> Line<'static> {
+            Line::from(vec![
+                Span::styled(format!("  {name:<11}"), theme.accent()),
+                Span::styled(description.to_string(), theme.dim()),
+            ])
+        };
+        let start = vec![
+            Line::from(Span::styled("Quick start", theme.heading())),
+            Line::from("  Ask Harness to inspect code, fix a bug, or plan a change."),
+            Line::from(""),
+            cmd("/help", "commands and keys"),
+            cmd("/diff", "review working-tree changes"),
+            cmd("/plan", "show the active plan"),
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Enter send  ·  Shift+Enter newline  ·  Ctrl+C cancel",
+                theme.dim(),
+            )),
+        ];
+        if width >= 72 {
+            let columns =
+                Layout::horizontal([Constraint::Percentage(44), Constraint::Percentage(56)])
+                    .split(sections);
+            frame.render_widget(
+                Paragraph::new(Text::from(workspace)).wrap(Wrap { trim: false }),
+                columns[0],
+            );
+            frame.render_widget(
+                Paragraph::new(Text::from(start)).wrap(Wrap { trim: false }),
+                columns[1],
+            );
+        } else {
+            let mut stacked = workspace;
+            stacked.push(Line::from(""));
+            stacked.extend(start);
+            frame.render_widget(
+                Paragraph::new(Text::from(stacked)).wrap(Wrap { trim: false }),
+                sections,
+            );
+        }
     }
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
         let theme = self.theme;
         let left = Line::from(vec![
-            Span::styled(" >_ ", theme.brand()),
+            Span::styled("◆ ", theme.accent_bold()),
             Span::styled("Harness", theme.bold()),
-            Span::styled(format!("  v{}", self.version), theme.dim()),
+            Span::styled("  ", theme.faint()),
+            Span::styled(self.project_label.clone(), theme.dim()),
         ]);
-        let right = if area.width >= 80 {
-            format!(
-                "{}  ·  {}  ·  {}",
-                self.provider, self.model, self.project_label
-            )
-        } else {
-            format!("{}  ·  {}", self.provider, self.model)
-        };
-        if area.width >= 48 {
-            let columns =
-                Layout::horizontal([Constraint::Length(26), Constraint::Min(0)]).split(area);
+        let right_plain = format!("{} / {}", self.provider, self.model);
+        let right_width = right_plain.chars().count() as u16;
+        if area.width >= 48 && right_width.saturating_add(24) <= area.width {
+            let columns = Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)])
+                .split(area);
             frame.render_widget(Paragraph::new(left), columns[0]);
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(right, theme.dim())))
-                    .alignment(Alignment::Right),
+                Paragraph::new(Line::from(vec![
+                    Span::styled(self.provider.clone(), theme.dim()),
+                    Span::styled(" / ", theme.faint()),
+                    Span::styled(self.model.clone(), theme.accent()),
+                ]))
+                .alignment(Alignment::Right),
                 columns[1],
             );
         } else {
@@ -1130,7 +1407,14 @@ impl App {
             let elapsed = self.busy_since.elapsed().as_secs();
             let mut spans = vec![
                 Span::styled(format!(" {spinner} "), theme.warning()),
-                Span::styled(self.busy_label.clone(), theme.bold()),
+                Span::styled(
+                    if self.cancelling {
+                        "Cancelling".to_string()
+                    } else {
+                        self.busy_label.clone()
+                    },
+                    theme.bold(),
+                ),
             ];
             if elapsed > 0 {
                 spans.push(Span::styled(format!("  {elapsed}s"), theme.dim()));
@@ -1180,12 +1464,17 @@ impl App {
         }
 
         if let Some(footer) = footer_area {
-            let hint = if footer.width >= 86 {
-                " Enter send  ·  Shift+Enter newline  ·  ↑↓ history  ·  PgUp/PgDn scroll  ·  /help commands  ·  Ctrl+C quit"
+            let hint = if self.unseen_lines > 0 {
+                format!(
+                    " ↓ {} new line(s) below  ·  Ctrl+End jump to latest  ·  PgUp/PgDn scroll",
+                    self.unseen_lines
+                )
+            } else if footer.width >= 88 {
+                " Enter send  ·  Shift+Enter newline  ·  Ctrl+O output  ·  /diff changes  ·  /help  ·  Ctrl+C quit".to_string()
             } else if footer.width >= 52 {
-                " Enter send  ·  Shift+Enter newline  ·  /help  ·  Ctrl+C quit"
+                " Enter send  ·  Shift+Enter newline  ·  /help  ·  Ctrl+C quit".to_string()
             } else {
-                " Enter send  ·  /help  ·  Ctrl+C quit"
+                " Enter send  ·  /help  ·  Ctrl+C quit".to_string()
             };
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(hint, theme.dim()))),
@@ -1194,56 +1483,128 @@ impl App {
         }
     }
 
-    fn draw_approval(&self, frame: &mut Frame) {
+    fn draw_approval(&mut self, frame: &mut Frame) {
         let Some(pending) = &self.pending_approval else {
             return;
         };
+        let tool = pending.tool.clone();
+        let reason = pending.reason.clone();
+        let command = pending.command.clone();
+        let preview = pending.preview.clone();
+        let scope_label = pending.scope_label.clone();
         let theme = self.theme;
         let area = frame.area();
         let width = area
             .width
-            .saturating_sub(8)
-            .clamp(36, 76)
+            .saturating_sub(4)
+            .clamp(36, 104)
             .min(area.width.saturating_sub(2));
-        let preview_lines = pending.preview.lines().count() as u16;
-        let max_height = area.height.saturating_sub(4).max(8).min(area.height);
-        let height = (preview_lines.min(6) + 7)
-            .clamp(8, max_height)
+        let max_height = area.height.saturating_sub(2).max(8).min(area.height);
+
+        let question = if command.is_some() {
+            "Would you like to run the following command?"
+        } else {
+            "Would you like to run the following tool?"
+        };
+        let mut body: Vec<Line<'static>> = vec![
+            Line::from(Span::styled(question, theme.bold())),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Environment: ", theme.bold()),
+                Span::styled("local", Style::default()),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Reason: ", theme.bold()),
+                Span::styled(reason, Style::default()),
+            ]),
+            Line::from(""),
+        ];
+        if let Some(command) = &command {
+            let mut lines = command.lines();
+            match lines.next() {
+                Some(first) => {
+                    let mut words = first.splitn(2, char::is_whitespace);
+                    let program = words.next().unwrap_or_default();
+                    let rest = words.next().unwrap_or_default();
+                    let mut spans = vec![
+                        Span::styled("$ ", theme.dim()),
+                        Span::styled(program.to_string(), theme.accent()),
+                    ];
+                    if !rest.is_empty() {
+                        spans.push(Span::raw(" "));
+                        spans.push(Span::styled(rest.to_string(), Style::default()));
+                    }
+                    body.push(Line::from(spans));
+                }
+                None => body.push(Line::from(vec![
+                    Span::styled("$ ", theme.dim()),
+                    Span::from(""),
+                ])),
+            }
+            for line in lines {
+                body.push(Line::from(Span::styled(
+                    format!("  {line}"),
+                    Style::default(),
+                )));
+            }
+        } else if preview.is_empty() {
+            body.push(Line::from(Span::styled(
+                format!("{tool} (no operation details provided)"),
+                theme.dim(),
+            )));
+        } else {
+            for part in preview.lines() {
+                body.push(Line::from(Span::styled(part.to_string(), Style::default())));
+            }
+        }
+        body.push(Line::from(""));
+        let options = [
+            "1. Yes, proceed (y)".to_string(),
+            format!("2. Yes, and don't ask again for {scope_label} (p)"),
+            "3. No, and tell Harness what to do differently (esc)".to_string(),
+        ];
+        for (index, option) in options.iter().enumerate() {
+            let style = if index == self.approval_selected {
+                theme.accent_bold()
+            } else {
+                Style::default()
+            };
+            body.push(Line::from(Span::styled(option.clone(), style)));
+        }
+        body.push(Line::from(""));
+        body.push(Line::from(Span::styled(
+            "Press enter to confirm or esc to cancel",
+            theme.dim(),
+        )));
+
+        let inner_width = width.saturating_sub(2).max(1);
+        let content_lines = Paragraph::new(Text::from(body.clone()))
+            .wrap(Wrap { trim: false })
+            .line_count(inner_width) as u16;
+        let height = (content_lines + 2)
+            .clamp(10, 24)
+            .min(max_height)
             .min(area.height);
         let x = area.x + area.width.saturating_sub(width) / 2;
         let y = area.y + area.height.saturating_sub(height) / 2;
         let modal = Rect::new(x, y, width, height);
         frame.render_widget(Clear, modal);
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme.warning())
-            .title(Line::from(Span::styled(
-                " Approve tool call? ",
-                theme.warning(),
-            )));
-        let inner = block.inner(modal);
-        frame.render_widget(block, modal);
+        frame.render_widget(Block::default().style(theme.panel_bg()), modal);
+        let inner = modal.inner(Margin {
+            horizontal: 1,
+            vertical: 1,
+        });
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled("Tool: ", theme.dim()),
-                Span::styled(pending.tool.clone(), theme.bold()),
-            ]),
-            Line::from(""),
-        ];
-        for part in pending.preview.lines() {
-            lines.push(Line::from(Span::styled(part.to_string(), Style::default())));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("[y] Allow", theme.success().add_modifier(Modifier::BOLD)),
-            Span::raw("    "),
-            Span::styled("[n / Esc] Deny", theme.error()),
-        ]));
+        let paragraph = Paragraph::new(Text::from(body)).wrap(Wrap { trim: false });
+        let max_scroll = paragraph
+            .line_count(inner.width)
+            .saturating_sub(inner.height as usize);
+        self.approval_scroll = self.approval_scroll.min(max_scroll);
         frame.render_widget(
-            Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+            paragraph.scroll((self.approval_scroll.min(u16::MAX as usize) as u16, 0)),
             inner,
         );
     }
@@ -1252,6 +1613,196 @@ impl App {
     fn has_pending_approval(&self) -> bool {
         self.pending_approval.is_some()
     }
+}
+
+fn render_edit_lines(diff: &str, parsed: &[DiffLine], theme: &Theme) -> Vec<Line<'static>> {
+    if parsed.is_empty() {
+        return diff
+            .lines()
+            .map(|line| Line::from(Span::styled(line.to_string(), theme.dim())))
+            .collect();
+    }
+
+    let mut lines = Vec::new();
+    let mut block_start = 0usize;
+    let mut index = 0usize;
+    while index <= parsed.len() {
+        let is_boundary = index == parsed.len()
+            || (index > block_start && is_diff_file_header(&parsed[index].text));
+        if !is_boundary {
+            index += 1;
+            continue;
+        }
+        if index > block_start {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            lines.extend(render_edit_block(&parsed[block_start..index], theme));
+        }
+        block_start = index;
+        index += 1;
+    }
+    lines
+}
+
+fn is_diff_file_header(text: &str) -> bool {
+    text.starts_with("diff --git ")
+        || text.starts_with("diff --cc ")
+        || text.starts_with("diff --combined ")
+}
+
+fn render_edit_block(block: &[DiffLine], theme: &Theme) -> Vec<Line<'static>> {
+    let mut path: Option<String> = None;
+    let mut old_path: Option<String> = None;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in block {
+        if let Some(rest) = line.text.strip_prefix("+++ ") {
+            if rest.trim() != "/dev/null" {
+                path = Some(clean_diff_path(rest.trim()));
+            }
+        } else if let Some(rest) = line.text.strip_prefix("--- ") {
+            if rest.trim() != "/dev/null" {
+                old_path = Some(clean_diff_path(rest.trim()));
+            }
+        }
+        match line.kind {
+            DiffLineKind::Added => added += 1,
+            DiffLineKind::Removed => removed += 1,
+            _ => {}
+        }
+    }
+    let path = path
+        .or(old_path)
+        .or_else(|| {
+            block
+                .iter()
+                .find(|line| is_diff_file_header(&line.text))
+                .and_then(|line| line.text.split(" b/").nth(1).map(ToOwned::to_owned))
+        })
+        .unwrap_or_else(|| "file".to_string());
+
+    let mut lines = vec![Line::from(vec![
+        Span::styled("• ", theme.bullet()),
+        Span::styled("Edited ", Style::default()),
+        Span::styled(path, theme.bold()),
+        Span::styled(format!(" (+{added}"), theme.success()),
+        Span::styled(format!(" -{removed}"), theme.error()),
+        Span::styled(")", theme.dim()),
+    ])];
+
+    for line in block {
+        match line.kind {
+            DiffLineKind::Added | DiffLineKind::Removed | DiffLineKind::Context => {
+                let style = match line.kind {
+                    DiffLineKind::Added => theme.diff_added(),
+                    DiffLineKind::Removed => theme.diff_removed(),
+                    _ => Style::default(),
+                };
+                let number = match line.kind {
+                    DiffLineKind::Removed => line.old_line.or(line.new_line),
+                    _ => line.new_line.or(line.old_line),
+                };
+                let number = number
+                    .map(|value| format!("{value:>4} "))
+                    .unwrap_or_else(|| "     ".to_string());
+                lines.push(Line::from(vec![
+                    Span::styled(number, theme.dim()),
+                    Span::styled(line.text.clone(), style),
+                ]));
+            }
+            DiffLineKind::Meta if line.text.starts_with("Binary files ") => {
+                lines.push(Line::from(Span::styled(
+                    format!("     {}", line.text),
+                    theme.dim(),
+                )));
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
+fn clean_diff_path(path: &str) -> String {
+    let path = path.split('\t').next().unwrap_or(path);
+    path.strip_prefix("a/")
+        .or_else(|| path.strip_prefix("b/"))
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn render_diff_lines(
+    summary: &str,
+    diff: &str,
+    parsed: &[DiffLine],
+    notice: Option<&str>,
+    width: u16,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if summary.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Git changes unavailable",
+            theme.warning(),
+        )));
+    } else {
+        for (index, line) in summary.lines().enumerate() {
+            let style = if index == 0 {
+                theme.heading()
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(line.to_string(), style)));
+        }
+    }
+    if let Some(notice) = notice {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("Note: {notice}"),
+            theme.warning(),
+        )));
+    }
+    if diff.trim().is_empty() {
+        return lines;
+    }
+    lines.push(Line::from(""));
+    if parsed.is_empty() {
+        for raw in diff.lines() {
+            lines.push(Line::from(raw.to_string()));
+        }
+        return lines;
+    }
+    let show_numbers = width >= 64;
+    for line in parsed {
+        let style = match line.kind {
+            DiffLineKind::File => theme.accent_bold(),
+            DiffLineKind::Hunk => theme.warning(),
+            DiffLineKind::Added => theme.diff_added(),
+            DiffLineKind::Removed => theme.diff_removed(),
+            DiffLineKind::Context => Style::default(),
+            DiffLineKind::Meta => theme.dim(),
+        };
+        let mut spans = Vec::new();
+        if show_numbers
+            && matches!(
+                line.kind,
+                DiffLineKind::Added | DiffLineKind::Removed | DiffLineKind::Context
+            )
+        {
+            let old = line
+                .old_line
+                .map(|number| number.to_string())
+                .unwrap_or_default();
+            let new = line
+                .new_line
+                .map(|number| number.to_string())
+                .unwrap_or_default();
+            spans.push(Span::styled(format!("{old:>5} {new:>5} "), theme.dim()));
+        }
+        spans.push(Span::styled(line.text.clone(), style));
+        lines.push(Line::from(spans));
+    }
+    lines
 }
 
 fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
@@ -1341,6 +1892,41 @@ fn plan_step_line(
     ])
 }
 
+fn format_tool_arguments(name: &str, arguments: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return truncate_chars(&arguments.replace('\n', " ↵ "), 120);
+    };
+    let text = |key: &str| value.get(key).and_then(|value| value.as_str());
+    let summary = match name {
+        "shell" => text("command").map(|command| format!("$ {}", command.replace('\n', " ↵ "))),
+        "read_file" => text("path").map(|path| path.to_string()),
+        "remember" => text("content").map(|content| content.replace('\n', " ↵ ")),
+        "browser" => text("action").map(|action| {
+            let mut summary = action.to_string();
+            if let Some(url) = text("url") {
+                summary.push(' ');
+                summary.push_str(url);
+            } else if let Some(selector) = text("selector") {
+                summary.push(' ');
+                summary.push_str(selector);
+            } else if let Some(path) = text("path") {
+                summary.push(' ');
+                summary.push_str(path);
+            }
+            summary
+        }),
+        "update_plan" => value
+            .get("steps")
+            .and_then(|steps| steps.as_array())
+            .map(|steps| format!("{} step(s)", steps.len())),
+        _ => None,
+    };
+    match summary {
+        Some(summary) => truncate_chars(&summary, 120),
+        None => truncate_chars(&arguments.replace('\n', " ↵ "), 120),
+    }
+}
+
 fn format_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
@@ -1420,6 +2006,7 @@ mod tests {
                 Entry::User { text } => output.push_str(text),
                 Entry::Assistant { raw, .. } => output.push_str(raw),
                 Entry::Tool { name, .. } => output.push_str(name),
+                Entry::Edit { diff, .. } => output.push_str(diff),
                 Entry::Notice(text) | Entry::Error(text) | Entry::Info(text) => {
                     output.push_str(text)
                 }
@@ -1560,28 +2147,61 @@ mod tests {
     }
 
     #[test]
-    fn approval_modal_routes_y_and_n() {
+    fn approval_modal_routes_choices_and_keys() {
         let mut app = App::new(test_info());
         app.on_event(ready_event());
         let (tx, rx) = std::sync::mpsc::channel();
         app.on_event(TuiEvent::Approval {
             tool: "shell".to_string(),
-            preview: "echo hi".to_string(),
+            reason: "Do you want to allow `echo` to run?".to_string(),
+            command: Some("echo hi".to_string()),
+            preview: String::new(),
+            scope_label: "commands that start with `echo hi`".to_string(),
             respond: tx,
         });
         assert!(app.has_pending_approval());
         app.handle_key(key(KeyCode::Char('y')));
-        assert_eq!(rx.try_recv(), Ok(true));
+        assert_eq!(rx.try_recv(), Ok(ApprovalResponse::AllowOnce));
         assert!(!app.has_pending_approval());
 
         let (tx, rx) = std::sync::mpsc::channel();
         app.on_event(TuiEvent::Approval {
             tool: "shell".to_string(),
-            preview: "rm -rf".to_string(),
+            reason: "Do you want to allow `rm` to run?".to_string(),
+            command: Some("rm -rf".to_string()),
+            preview: String::new(),
+            scope_label: "commands that start with `rm -rf`".to_string(),
             respond: tx,
         });
         app.handle_key(key(KeyCode::Esc));
-        assert_eq!(rx.try_recv(), Ok(false));
+        assert_eq!(rx.try_recv(), Ok(ApprovalResponse::Deny));
+        assert!(!app.has_pending_approval());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.on_event(TuiEvent::Approval {
+            tool: "shell".to_string(),
+            reason: "Do you want to allow `ls` to run?".to_string(),
+            command: Some("ls".to_string()),
+            preview: String::new(),
+            scope_label: "commands that start with `ls`".to_string(),
+            respond: tx,
+        });
+        app.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(rx.try_recv(), Ok(ApprovalResponse::AllowAlways));
+        assert!(!app.has_pending_approval());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.on_event(TuiEvent::Approval {
+            tool: "shell".to_string(),
+            reason: "Do you want to allow `ls` to run?".to_string(),
+            command: Some("ls".to_string()),
+            preview: String::new(),
+            scope_label: "commands that start with `ls`".to_string(),
+            respond: tx,
+        });
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv(), Ok(ApprovalResponse::AllowAlways));
         assert!(!app.has_pending_approval());
     }
 
@@ -1666,5 +2286,235 @@ mod tests {
         let _ = render_screen(&mut app, 20, 6);
         let mut app = App::new(test_info());
         let _ = render_screen(&mut app, 30, 10);
+    }
+
+    #[test]
+    fn ctrl_c_during_busy_requests_cancellation_once() {
+        let mut app = App::new(test_info());
+        app.on_event(ready_event());
+        app.start_busy("Thinking");
+        assert_eq!(app.handle_key(ctrl(KeyCode::Char('c'))), UiAction::Cancel);
+        assert!(app.is_busy());
+        assert!(app.hint.is_some());
+        assert_eq!(app.handle_key(ctrl(KeyCode::Char('c'))), UiAction::None);
+        assert!(!app.should_quit());
+        app.on_event(TuiEvent::Idle);
+        assert!(!app.is_busy());
+        assert!(!app.cancelling);
+    }
+
+    #[test]
+    fn ctrl_o_opens_scrollable_tool_output_overlay() {
+        let mut app = App::new(test_info());
+        app.on_event(ready_event());
+        app.on_event(TuiEvent::ToolCall {
+            name: "shell".to_string(),
+            arguments: "{\"command\":\"seq 1 30\"}".to_string(),
+        });
+        let output = (1..=30)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.on_event(TuiEvent::ToolResult {
+            name: "shell".to_string(),
+            ok: true,
+            text: output,
+        });
+        assert_eq!(app.handle_key(ctrl(KeyCode::Char('o'))), UiAction::None);
+        assert!(app.overlay.is_some());
+        let screen = render_screen(&mut app, 80, 20);
+        assert!(screen.contains("Tool output:"));
+        assert!(screen.contains("shell"));
+        assert!(screen.contains("line 1"));
+
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        let _ = render_screen(&mut app, 80, 20);
+        assert_eq!(app.overlay.as_ref().unwrap().scroll, 2);
+
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.overlay.is_none());
+        let screen = render_screen(&mut app, 80, 20);
+        assert!(screen.contains("shell"));
+        assert!(screen.contains("done"));
+    }
+
+    #[test]
+    fn edit_diff_renders_inline_with_counts() {
+        let mut app = App::new(test_info());
+        app.on_event(ready_event());
+        app.on_event(TuiEvent::ToolCall {
+            name: "shell".to_string(),
+            arguments: "{\"command\":\"sed -i ...\"}".to_string(),
+        });
+        app.on_event(TuiEvent::ToolResult {
+            name: "shell".to_string(),
+            ok: true,
+            text: "exit code: 0".to_string(),
+        });
+        app.on_event(TuiEvent::Edit(
+            "\
+diff --git a/README.md b/README.md
+index 1111111..2222222 100644
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,2 @@
+-# Harness
++# Welcome to Harness
+ A light weight agentic Harness
+"
+            .to_string(),
+        ));
+        app.on_event(TuiEvent::Idle);
+        let screen = render_screen(&mut app, 100, 24);
+        assert!(screen.contains("Edited README.md"));
+        assert!(screen.contains("(+1 -1)"));
+        assert!(screen.contains("-# Harness"));
+        assert!(screen.contains("+# Welcome to Harness"));
+        assert!(!screen.contains("diff --git"));
+    }
+
+    #[test]
+    fn slash_diff_opens_read_only_changes_overlay() {
+        let mut app = App::new(test_info());
+        app.on_event(ready_event());
+        app.composer.insert_str("/diff");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            UiAction::Command("/diff".to_string())
+        );
+        assert!(app.is_busy());
+
+        let filler = (1..=30)
+            .map(|n| format!(" filler context {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.on_event(TuiEvent::Changes(ChangeSet {
+            summary: "Changed files (read-only preview; staged and unstaged):\n M src/lib.rs"
+                .to_string(),
+            diff: format!(
+                "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,2 @@
+-old line
++new line
+ context line
+{filler}
+"
+            ),
+            notice: Some("Untracked files are not shown in the diff.".to_string()),
+            in_repository: true,
+        }));
+        app.on_event(TuiEvent::Idle);
+        let screen = render_screen(&mut app, 100, 24);
+        assert!(screen.contains("Changes:"));
+        assert!(screen.contains("read-only Git preview"));
+        assert!(screen.contains("src/lib.rs"));
+        assert!(screen.contains("+new line"));
+        assert!(screen.contains("Untracked files"));
+        assert!(screen.contains("Note:"));
+
+        app.handle_key(key(KeyCode::Down));
+        let _ = render_screen(&mut app, 100, 24);
+        assert_eq!(app.overlay.as_ref().unwrap().scroll, 1);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn approval_overlay_matches_permission_prompt_and_selection() {
+        let mut app = App::new(test_info());
+        app.on_event(ready_event());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.on_event(TuiEvent::Approval {
+            tool: "shell".to_string(),
+            reason: "Do you want to allow `ls` to run inside the project sandbox?".to_string(),
+            command: Some("ls C:\\Users\\Lakshwin".to_string()),
+            preview: String::new(),
+            scope_label: "commands that start with `ls C:\\Users\\Lakshwin`".to_string(),
+            respond: tx,
+        });
+        let screen = render_screen(&mut app, 100, 24);
+        assert!(screen.contains("Would you like to run the following command?"));
+        assert!(screen.contains("Environment: local"));
+        assert!(screen.contains("Reason: Do you want to allow `ls`"));
+        assert!(screen.contains("$ ls"));
+        assert!(screen.contains("1. Yes, proceed (y)"));
+        assert!(screen.contains("2. Yes, and don't ask again for commands that start with"));
+        assert!(screen.contains("3. No, and tell Harness what to do differently (esc)"));
+        assert!(screen.contains("Press enter to confirm or esc to cancel"));
+        assert!(rx.try_recv().is_err());
+
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.approval_selected, 1);
+        let _ = render_screen(&mut app, 100, 24);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv(), Ok(ApprovalResponse::AllowAlways));
+        assert!(!app.has_pending_approval());
+    }
+
+    #[test]
+    fn approval_overlay_scrolls_long_details() {
+        let mut app = App::new(test_info());
+        app.on_event(ready_event());
+        let preview = (1..=30)
+            .map(|n| format!("detail line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.on_event(TuiEvent::Approval {
+            tool: "remember".to_string(),
+            reason: "Do you want to allow Harness to update the project memory?".to_string(),
+            command: None,
+            preview,
+            scope_label: "`remember` calls with these arguments".to_string(),
+            respond: tx,
+        });
+        let screen = render_screen(&mut app, 80, 14);
+        assert!(screen.contains("Would you like to run the following tool?"));
+        assert!(screen.contains("detail line 1"));
+        assert!(!screen.contains("detail line 30"));
+        assert!(rx.try_recv().is_err());
+
+        app.handle_key(key(KeyCode::End));
+        let screen = render_screen(&mut app, 80, 14);
+        assert!(screen.contains("detail line 30"));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(rx.try_recv(), Ok(ApprovalResponse::AllowOnce));
+        assert!(!app.has_pending_approval());
+    }
+
+    #[test]
+    fn scrolling_up_keeps_view_anchored_and_counts_unseen_lines() {
+        let mut app = App::new(test_info());
+        app.on_event(ready_event());
+        let initial = (1..=40)
+            .map(|n| format!("initial line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.on_event(TuiEvent::AssistantText(initial));
+        let _ = render_screen(&mut app, 80, 20);
+        assert!(app.last_max_scroll > 0);
+        app.handle_key(key(KeyCode::PageUp));
+        let offset = app.scroll_offset;
+        assert!(offset > 0);
+
+        let added = (1..=20)
+            .map(|n| format!("new line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.on_event(TuiEvent::AssistantText(added));
+        let screen = render_screen(&mut app, 80, 20);
+        assert!(app.scroll_offset > offset);
+        assert!(app.unseen_lines > 0);
+        assert!(screen.contains("new line(s) below"));
+
+        app.handle_key(ctrl(KeyCode::End));
+        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.unseen_lines, 0);
+        let screen = render_screen(&mut app, 80, 20);
+        assert!(screen.contains("new line 20"));
     }
 }

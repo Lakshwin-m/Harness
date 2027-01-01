@@ -64,6 +64,16 @@ impl Tool for ShellTool {
         )
     }
 
+    fn approval_reason(&self, args: &Value) -> String {
+        let command = args
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let program = command.split_whitespace().next().unwrap_or("this command");
+        format!("Do you want to allow `{program}` to run inside the project sandbox?")
+    }
+
     fn execute<'a>(&'a self, args: &'a Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             let command = parse_command(args)?;
